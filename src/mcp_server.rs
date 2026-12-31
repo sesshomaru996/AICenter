@@ -21,7 +21,7 @@ fn tools() -> Value {
     let id = json!({"type":"string","format":"uuid"});
     let mut list = json!([
         {"name":"quota","description":"Cached remaining quota (* active), resets UTC and cooldown.","inputSchema":{"properties":{"tool":{"enum":["codex","claude","agy"]}}}},
-        {"name":"delegate","description":"Start a sandboxed task in an allowed Git folder. Costs quota. Returns job id.","inputSchema":{"required":["agent","folder","task"],"properties":{"agent":{"enum":["codex","agy"]},"folder":{"type":"string"},"task":{"type":"string"},"mode":{"enum":["read","write"],"default":"read"},"timeout_minutes":{"type":"integer","minimum":1,"maximum":240,"default":40},"label":{"type":"string"}}}},
+        {"name":"delegate","description":"Start a sandboxed task in an allowed Git folder. Costs quota. Switches codex/agy if one cannot work. Returns job id and a wait command to run in a background shell.","inputSchema":{"required":["agent","folder","task"],"properties":{"agent":{"enum":["codex","agy"]},"folder":{"type":"string"},"task":{"type":"string"},"mode":{"enum":["read","write"],"default":"read"},"timeout_minutes":{"type":"integer","minimum":1,"maximum":240,"default":40},"label":{"type":"string"},"level":{"enum":["light","standard","heavy"],"default":"standard","description":"How hard the task is; picks model and effort."},"model":{"type":"string"},"effort":{"enum":["low","medium","high","xhigh","max"]},"fallback":{"type":"boolean","default":true}}}},
         {"name":"job","description":"Last 10 jobs or status and final answer. Optionally wait for change.","inputSchema":{"properties":{"id":id,"wait_seconds":{"type":"integer","minimum":0,"maximum":50}}}},
         {"name":"stop_job","description":"Stop a delegated job. Edits remain.","inputSchema":{"required":["id"],"properties":{"id":id}}}
     ]);
@@ -50,7 +50,7 @@ fn quota(
             continue;
         }
         let mut header = pid.display_name().to_owned();
-        if let Some(time) = jobs::cooldown(&jobs, pid) {
+        if let Some(time) = jobs::cooldown(&jobs, pid, vault.active(pid)) {
             header.push_str(&format!(" cooldown {}", time.format("%m-%d %H:%M")))
         }
         lines.push(header);
@@ -151,6 +151,8 @@ fn call(params: Value, cancel: &AtomicBool) -> Option<Value> {
             if !(rule["minimum"].as_u64()?..=rule["maximum"].as_u64()?).contains(&value.as_u64()?) {
                 return None;
             }
+        } else if rule["type"] == "boolean" {
+            value.as_bool()?;
         } else {
             value.as_str()?;
         }
@@ -169,7 +171,7 @@ fn call(params: Value, cancel: &AtomicBool) -> Option<Value> {
             serde_json::from_value(args["tool"].clone()).ok(),
             &config,
         )
-        .map_err(|_| "Quota cache unavailable"),
+        .map_err(|_| "Quota cache unavailable".to_owned()),
         "delegate" => jobs::delegate(
             &paths,
             serde_json::from_value(args).ok()?,
@@ -182,13 +184,14 @@ fn call(params: Value, cancel: &AtomicBool) -> Option<Value> {
             args["wait_seconds"].as_u64().unwrap_or(0),
             cancel,
             config.privacy,
-        ),
-        "stop_job" => jobs::stop(&paths.user_home, id?),
+        )
+        .map_err(str::to_owned),
+        "stop_job" => jobs::stop(&paths.user_home, id?).map_err(str::to_owned),
         _ => return None,
     };
     Some(match out {
         Ok(s) => result(s, false),
-        Err(e) => result(e.into(), true),
+        Err(e) => result(e, true),
     })
 }
 fn send(id: Value, response: Result<Value, (i32, &str)>) {

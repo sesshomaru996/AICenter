@@ -23,17 +23,39 @@ The client launches the private copy at **%USERPROFILE%\.ai-center\bin\ai-center
 | Tool | What to ask for |
 | --- | --- |
 | quota | All tools, or filter by **tool**: codex, claude or agy. An asterisk marks the active profile. Shows counted five-hour and weekly balances, reset times in UTC, cache age in minutes, stale data, error class and recent cooldowns when known. Email addresses are masked. |
-| delegate | Provide **agent** (codex or agy), **folder** (absolute path) and **task** (up to 32 KiB). Optional **label**, **mode** (read by default, or write), **timeout_minutes** (1–240, default 40). Returns an ID immediately. |
+| delegate | Provide **agent** (codex or agy), **folder** (absolute path) and **task** (up to 32 KiB). Optional **label**, **mode** (read by default, or write), **timeout_minutes** (1–240, default 40, per agent), **level**, **model**, **effort** and **fallback** (on by default). Returns an ID and a **wait** command immediately. |
 | job | Without **id**, lists the last ten jobs. With **id**, shows status and activity. Set **wait_seconds** to 0–50 to wait for a change. Finished jobs include the reason, up to 4,000 characters of the final message, and up to 20 paths plus the total from Git status. This can include changes already present before the job. |
 | stop_job | Give the job **id**. Stops only a job started by AI Center, not a normal interactive session. It does not undo edits. |
 
 Privacy mode shows account aliases and hides job labels. It also hides folders and results in the AI Center window. The client that asks for a job by ID still gets its answer and changed paths, because it cannot use the work otherwise.
 
+## Waiting, switching and asking you
+
+**Waiting.** `ai-center.exe mcp-wait <id>` blocks until the job ends and prints the same answer as **job**. It exits 0 when the job is done, 1 when it is not, and 2 for an unknown ID. A client that can run a background shell is told when it finishes, without asking again and again.
+
+**Switching.** An agent that is not installed, is cooling down or has no quota left (from AI Center's cache) is not started; the other one takes the job. If a run ends with no quota, login needed, failure or a stall, the other agent continues. In write mode it is told to check the changes already there. A cooldown ends early when you switch that tool to another account.
+
+**Asking you.** When neither agent can do the work, the answer tells the client to stop and ask you whether Claude should do it instead.
+
+**Model and effort.**
+
+| level | Codex model | effort (both) |
+| --- | --- | --- |
+| light | gpt-6-luna | low |
+| standard (default) | your Codex default | medium |
+| heavy | gpt-6.2-astra | high |
+
+A Codex model is used only if it is in your account's model list (`models_cache.json`, or the file set as `model_catalog_json` in Codex's `config.toml`). A gateway prefix such as `codex/` is kept. Antigravity keeps its default model unless the client passes **model**. A **model** or **effort** you pass applies to the requested agent only. If a CLI refuses a model or effort, the job runs once more with the CLI defaults.
+
+## The Claude Code skill
+
+Turning AI Center on for Claude Code also installs the **ai-center-delegate** skill, which tells Claude when to hand work over, how to brief and check it, and which level to pick. Turning it off removes the skill. To keep your own edits, delete the "managed by AI Center" line in that file.
+
 ## What can run
 
 The folder must be in a local Git work tree inside an allowed folder. AI Center checks resolved paths twice, including junctions. Drive roots, the home folder, private AI and SSH directories, AI Center data, UNC and WSL paths are not valid targets. Only one writer can run in a work tree across all clients. A delegated job cannot delegate again.
 
-The agent must be installed and ready to use. Codex runs with read-only or workspace-write sandboxing. Antigravity uses sandboxed print mode with plan or accept-edits. AI Center does not grant trust, bypass approvals or enable network access. If approval or login is required, resolve it yourself in the original tool. Quota and login failures indicate a cooldown and whether the other CLI is installed and not cooling down; AI Center does not probe it, retry or switch agents automatically.
+The agent must be installed and ready to use. Codex runs with read-only or workspace-write sandboxing. Antigravity uses sandboxed print mode with plan or accept-edits. AI Center does not grant trust, bypass approvals or enable network access. If approval or login is required, resolve it yourself in the original tool. Quota and login failures start a cooldown. AI Center does not probe accounts.
 
 Closing the client does not cancel a job. Use **Settings → MCP → Jobs** to stop it or read its result. Ten minutes without output or file changes counts as stalled. If a supervisor dies, Windows closes its job object and the job is reported lost.
 

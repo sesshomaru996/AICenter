@@ -175,6 +175,13 @@ fn main() -> eframe::Result<()> {
             }
             return Ok(());
         }
+        Some("mcp-wait") => {
+            let Some(id) = env::args_os().nth(2).and_then(|s| s.to_str()?.parse().ok()) else {
+                std::process::exit(2)
+            };
+            diagnose::attach_console();
+            std::process::exit(jobs::wait(&AppPaths::from_env(), id));
+        }
         Some("mcp-setup") => { mcp::setup(); return Ok(()); }
         _ => {}
     }
