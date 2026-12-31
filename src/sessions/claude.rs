@@ -63,7 +63,7 @@ fn pid_liveness(entry: &ClaudePidSession, processes: Option<&super::process::Pro
 
 pub fn parse_bytes(bytes: &[u8]) -> ParsedSession {
     let mut parsed = ParsedSession::default();
-    let mut pending_calls = Vec::new();
+    let mut pending_calls: Vec<usize> = Vec::new();
     let mut summed_tokens = TokenUsage::default();
     let mut cost_state_tokens = TokenUsage::default();
     let mut seen_msg_ids: HashSet<String> = HashSet::new();
@@ -96,10 +96,13 @@ pub fn parse_bytes(bytes: &[u8]) -> ParsedSession {
                     .flatten().filter_map(|block| block["text"].as_str())).map(str::trim);
                 let interrupt = texts.clone().any(|text| matches!(text,
                     "[Request interrupted by user]" | "[Request interrupted by user for tool use]"));
-                let command = texts.clone().any(|text| ["<command-name>", "<command-message>", "<local-command-stdout>", "<local-command-caveat>"]
+                let command = texts.clone().any(|text| ["<command-name>", "<command-message>", "<local-command-stdout>", "<local-command-caveat>",
+                    "<bash-input>", "<bash-stdout>", "<bash-stderr>"]
                     .iter().any(|tag| text.starts_with(tag)));
-                let prompt = main && !command && !interrupt;
-                if main && interrupt {
+                let user = main && v["isCompactSummary"] != true && !command;
+                let prompt = user && !interrupt;
+                if user && interrupt {
+                    pending_calls.clear();
                     parsed.set_turn(false);
                     parsed.activity = Activity::default();
                 } else if prompt {
@@ -141,6 +144,9 @@ pub fn parse_bytes(bytes: &[u8]) -> ParsedSession {
                                 }
                             }
                             "tool_result" => {
+                                if user && let Some(id) = block["tool_use_id"].as_str() {
+                                    pending_calls.retain(|&i| parsed.events[i].meta.call_id.as_deref() != Some(id));
+                                }
                                 let is_err = block["is_error"].as_bool().unwrap_or(false);
                                 let raw_text = extract_tool_result_text(&block["content"]);
                                 let text = if is_err {
@@ -212,7 +218,7 @@ pub fn parse_bytes(bytes: &[u8]) -> ParsedSession {
                                     json_str(&block["name"]).unwrap_or_else(|| t("sessions.tool").into());
                                 if main {
                                     pending_calls.push(parsed.events.len());
-                                    parsed.activity = if name == "AskUserQuestion" { Activity::Input } else { Activity::Tool };
+                                    parsed.activity = Activity::Tool;
                                 }
                                 let input_text = if block["input"].is_null() {
                                     String::new()
@@ -295,7 +301,11 @@ pub fn parse_bytes(bytes: &[u8]) -> ParsedSession {
 
     if parsed.turn_active {
         for index in pending_calls {
-            parsed.events[index].meta.pending = true;
+            let event = &mut parsed.events[index];
+            event.meta.pending = true;
+            if matches!(event.tool_name.as_deref(), Some("AskUserQuestion" | "ExitPlanMode")) {
+                parsed.activity = Activity::Input;
+            }
         }
     }
     parsed.tokens = if summed_tokens.effective_total() >= cost_state_tokens.effective_total() {
@@ -317,6 +327,22 @@ pub fn scan_sessions(
     }
 
     let registry = if inputs.wsl { None } else { read_registry(claude_dir, inputs.processes) };
+    let accounted = inputs.processes.is_some_and(|snapshot| {
+        let mut remaining: HashSet<_> = snapshot.claude_pids.keys().copied().collect();
+        for p in snapshot.processes.iter().filter(|p| p.tool == ProviderId::Claude) {
+            if p.session_candidate || matches!(p.kind, super::process::Kind::Unverified(_)) {
+                remaining.insert(p.pid);
+            } else {
+                remaining.remove(&p.pid);
+            }
+        }
+        for r in registry.iter().flat_map(|entries| entries.values()) {
+            if pid_liveness(r, inputs.processes) == Liveness::Alive {
+                remaining.remove(&r.pid);
+            }
+        }
+        remaining.is_empty()
+    });
     let jsonl_files = collect_project_jsonl_files(claude_dir);
 
     let mut summaries = Vec::with_capacity(jsonl_files.len());
@@ -334,7 +360,7 @@ pub fn scan_sessions(
         let entry = registry.as_ref().and_then(|entries| entries.get(&id));
         let own = match entry {
             Some(r) => pid_liveness(r, inputs.processes),
-            None if registry.is_some() && !parsed.turn_active && super::quiet_log(mtime, now) => Liveness::Dead,
+            None if registry.is_some() && (!parsed.turn_active || accounted) && super::quiet_log(mtime, now) => Liveness::Dead,
             None => Liveness::Unknown,
         };
         let liveness = inputs.liveness(ProviderId::Claude, &id, || own);
@@ -556,6 +582,31 @@ mod tests {
     use crate::{fsutil::TestDir, sessions::SessionStatus};
 
     #[test]
+    fn parallel_tools_do_not_hide_unanswered_input() {
+        for name in ["AskUserQuestion", "ExitPlanMode"] {
+            let ask = serde_json::json!({"type":"assistant","message":{"content":[{"type":"tool_use","name":name,"id":"q"}]}});
+            let log = format!("{ask}\n{}", r#"{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Read","id":"r"}]}}
+{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"r"}]}}
+{"type":"user","isSidechain":true,"message":{"content":[{"type":"tool_result","tool_use_id":"q"}]}}"#);
+            assert_eq!(parse_bytes(log.as_bytes()).activity, Activity::Input);
+            for reply in [r#"[{"type":"tool_result","tool_use_id":"q"}]"#, r#""next""#, r#""[Request interrupted by user]""#] {
+                let answered = format!("{log}\n{{\"type\":\"user\",\"message\":{{\"content\":{reply}}}}}");
+                assert_eq!(parse_bytes(answered.as_bytes()).activity, Activity::Inferred);
+            }
+        }
+    }
+
+    #[test]
+    fn bash_and_compaction_are_not_prompts() {
+        let log = br#"{"type":"user","message":{"content":"<bash-input>test"}}
+{"type":"user","message":{"content":"<bash-stdout>ok"}}
+{"type":"user","message":{"content":"<bash-stderr>error"}}
+{"type":"user","isCompactSummary":true,"message":{"content":"compressed"}}"#;
+        let parsed = parse_bytes(log);
+        assert!(!parsed.state_seen && parsed.title.is_none());
+    }
+
+    #[test]
     fn interrupts_and_noise_preserve_main_turn() {
         let main = r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"main","name":"Bash"}]}}"#;
         let child = r#"{"type":"assistant","isSidechain":true,"message":{"usage":{"input_tokens":17},"content":[{"type":"tool_use","id":"child","name":"Bash"}]}}"#;
@@ -586,6 +637,46 @@ mod tests {
             assert!(!parsed.turn_active && !parsed.events[0].meta.pending);
             assert_eq!(parsed.activity, Activity::Inferred);
         }
+    }
+
+    #[test]
+    fn quiet_active_session_needs_an_unaccounted_process() {
+        use super::super::{ScanInputs, process::{Kind, ProcessSnapshot, RunningProcess}};
+        let dir = TestDir::new();
+        fs::create_dir_all(dir.0.join("projects/demo")).unwrap();
+        fs::create_dir(dir.0.join("sessions")).unwrap();
+        let path = dir.0.join("projects/demo/s.jsonl");
+        fs::write(&path, r#"{"type":"user","message":{"content":"hi"}}"#).unwrap();
+        fs::write(dir.0.join("sessions/7.json"), r#"{"pid":7,"sessionId":"other","procStart":1234}"#).unwrap();
+        let now = file_mtime_utc(&path).unwrap();
+        let scan = |kind, age| {
+            let mut p = ProcessSnapshot::default();
+            p.claude_pids.extend([(7, Some(1234)), (8, Some(5678))]);
+            p.processes.push(RunningProcess { pid: 8, session_candidate: kind == Kind::Cli, kind,
+                checked: false, path: None, tool: ProviderId::Claude, name: "claude.exe".into(), creation_filetime: Some(5678) });
+            let inputs = ScanInputs { processes: Some(&p), ..Default::default() };
+            scan_sessions(&mut Default::default(), &dir.0, &inputs, now + chrono::Duration::minutes(age))[0].liveness
+        };
+        assert_eq!(scan(Kind::Helper, 2), Liveness::Unknown);
+        assert_eq!(scan(Kind::Helper, 3), Liveness::Dead);
+        assert_eq!(scan(Kind::Cli, 3), Liveness::Unknown);
+        assert_eq!(scan(Kind::Unverified("unknown"), 3), Liveness::Unknown);
+    }
+
+    #[test]
+    fn busy_headless_session_outlives_quiet_pending_tool() {
+        let dir = TestDir::new();
+        fs::create_dir_all(dir.0.join("projects/demo")).unwrap();
+        fs::create_dir(dir.0.join("sessions")).unwrap();
+        let path = dir.0.join("projects/demo/s.jsonl");
+        fs::write(&path, r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"a","name":"Bash"}]}}"#).unwrap();
+        fs::write(dir.0.join("sessions/7.json"), r#"{"pid":7,"sessionId":"s","procStart":1234,"status":"busy"}"#).unwrap();
+        let mut p = super::super::process::ProcessSnapshot::default();
+        p.claude_pids.insert(7, Some(1234));
+        let inputs = super::super::ScanInputs { processes: Some(&p), ..Default::default() };
+        let now = file_mtime_utc(&path).unwrap() + chrono::Duration::minutes(31);
+        let row = scan_sessions(&mut Default::default(), &dir.0, &inputs, now).remove(0);
+        assert_eq!((row.status, row.activity), (SessionStatus::Running, Activity::Tool));
     }
 
     #[test]

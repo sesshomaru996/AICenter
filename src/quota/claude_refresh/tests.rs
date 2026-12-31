@@ -299,6 +299,29 @@ fn live_adapter_backs_up_and_verifies_fixture_files() {
 }
 
 #[test]
+fn inactive_skips_damaged_sibling_once() {
+    let dir = crate::fsutil::TestDir::new();
+    let claude = Claude { config: dir.0.join("live"), home: dir.0.clone() };
+    let mut vault = Vault::empty(dir.0.join("vault"));
+    let saved = snapshot("a", OLD, 1);
+    let id = vault.save_with_active(&claude, None, "a", saved.clone(), false).unwrap();
+    let sibling = vault.save_with_active(&claude, None, "b", snapshot("b", EXTERNAL, 1), false).unwrap();
+    let endpoint = Snapshot::Endpoint { provider: ProviderId::Claude, auth: None, config: "{}".into() };
+    vault.save_with_active(&claude, None, "api", endpoint, false).unwrap();
+    let mut logs = LogBuffer::default();
+    let store = LiveStore { vault: &mut vault, claude: &claude, logs: &mut logs, id };
+    let mut skipped = false;
+    store.check_unused(&saved, OLD, &mut skipped).unwrap();
+    assert!(!skipped, "API endpoints hold no refresh token and are not damaged");
+    std::fs::write(vault.root().join(format!("profiles/{sibling}/snapshot.dpapi")), b"broken").unwrap();
+    let mut logs = LogBuffer::default();
+    let mut store = LiveStore { vault: &mut vault, claude: &claude, logs: &mut logs, id };
+    assert!(store.begin_inactive(&saved, Utc::now()).is_ok());
+    assert_eq!(logs.entries().len(), 1);
+    assert_eq!(logs.entries()[0].level, LogLevel::Warn);
+}
+
+#[test]
 fn inactive_refuses_shared_credentials_and_unreadable_instances() {
     use crate::fsutil::TestDir;
     use std::fs;
@@ -326,7 +349,7 @@ fn inactive_refuses_shared_credentials_and_unreadable_instances() {
             }
         }
         let mut logs = LogBuffer::default();
-        let store = LiveStore { vault: &mut vault, claude: &claude, logs: &mut logs, id };
+        let mut store = LiveStore { vault: &mut vault, claude: &claude, logs: &mut logs, id };
         let http = success();
         let result = store.begin_inactive(&saved, Utc::now()).and_then(|r| http.refresh(&r));
         assert!(matches!(result, Err(Failure::InUse)), "{case}");

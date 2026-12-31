@@ -603,7 +603,7 @@ impl App {
             .unwrap()
             .sessions
             .iter()
-            .filter(|s| s.activity.attention() && s.status != SessionStatus::Finished)
+            .filter(|s| s.in_tab(sessions::SessionTab::Waiting))
             .count();
         let items = PAGES.map(|(page, icon, key)| RailItem {
             icon,

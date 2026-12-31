@@ -48,7 +48,7 @@ pub fn parse_index_bytes(bytes: &[u8]) -> HashMap<String, CodexIndexEntry> {
 
 pub fn parse_bytes(bytes: &[u8]) -> ParsedSession {
     let mut parsed = ParsedSession::default();
-    let mut pending = std::collections::HashSet::new();
+    let mut pending = HashMap::new();
     let mut cumulative_tokens: Option<TokenUsage> = None;
     let mut summed_tokens = TokenUsage::default();
 
@@ -94,7 +94,10 @@ pub fn parse_bytes(bytes: &[u8]) -> ParsedSession {
                 parsed.set_turn(true);
             }
             ("response_item", "function_call" | "custom_tool_call") => {
-                pending.insert(payload["call_id"].as_str().unwrap_or("").to_owned());
+                let escalated = payload["type"] == "function_call" && payload["arguments"].as_str()
+                    .and_then(|args| serde_json::from_str::<Value>(args).ok())
+                    .is_some_and(|args| args["sandbox_permissions"] == "require_escalated");
+                pending.insert(payload["call_id"].as_str().unwrap_or("").to_owned(), escalated);
                 parsed.set_turn(true);
             }
             ("response_item", "function_call_output" | "custom_tool_call_output") => {
@@ -104,7 +107,11 @@ pub fn parse_bytes(bytes: &[u8]) -> ParsedSession {
             ("event_msg", "agent_message") | ("response_item", "message")
                 if kind == "event_msg" || payload["role"] == "assistant" =>
             {
-                parsed.set_turn(!pending.is_empty() || payload["phase"] == "commentary");
+                parsed.set_turn(match payload["phase"].as_str() {
+                    Some("final_answer") => !pending.is_empty(),
+                    Some("commentary") => true,
+                    _ => parsed.turn_active || !parsed.state_seen,
+                });
             }
             ("response_item", "message") if payload["role"] == "user" => {
                 parsed.set_turn(true);
@@ -256,7 +263,9 @@ pub fn parse_bytes(bytes: &[u8]) -> ParsedSession {
                         }
                     }
                     "task_complete" => {
-                        if let Some(err) = json_str(&payload["error"]) {
+                        if !payload["error"].is_null() {
+                            let err = json_str(&payload["error"]).or_else(|| json_str(&payload["error"]["message"]))
+                                .unwrap_or_else(|| t("sessions.unknown_error").into());
                             parsed.events.push(SessionEvent {
                                 time: ts,
                                 kind: EventKind::System,
@@ -316,8 +325,11 @@ pub fn parse_bytes(bytes: &[u8]) -> ParsedSession {
     }
 
     if parsed.turn_active && !pending.is_empty() {
+        if matches!(parsed.activity, Activity::Inferred | Activity::Tool) && pending.values().any(|&escalated| escalated) {
+            parsed.activity = Activity::MaybeApproval;
+        }
         for event in parsed.events.iter_mut().rev() {
-            if event.kind == EventKind::ToolCall && pending.remove(event.meta.call_id.as_deref().unwrap_or("")) {
+            if event.kind == EventKind::ToolCall && pending.remove(event.meta.call_id.as_deref().unwrap_or("")).is_some() {
                 event.meta.pending = true;
             }
             if pending.is_empty() { break; }
@@ -580,12 +592,48 @@ mod tests {
     use crate::{fsutil::TestDir, sessions::SessionStatus};
 
     #[test]
+    fn only_pending_escalated_calls_suggest_approval() {
+        let mut log = String::from(r#"{"type":"response_item","payload":{"type":"function_call","call_id":"a","arguments":"{\"sandbox_permissions\":\"require_escalated\"}"}}
+{"type":"response_item","payload":{"type":"function_call","call_id":"b","arguments":"{\"command\":\"require_escalated\"}"}}"#);
+        assert_eq!(parse_bytes(log.as_bytes()).activity, Activity::MaybeApproval);
+        log.push_str(r#"
+{"type":"response_item","payload":{"type":"function_call_output","call_id":"b"}}"#);
+        assert_eq!(parse_bytes(log.as_bytes()).activity, Activity::MaybeApproval);
+        log.push_str(r#"
+{"type":"response_item","payload":{"type":"function_call_output","call_id":"a"}}"#);
+        let parsed = parse_bytes(log.as_bytes());
+        assert!(parsed.turn_active);
+        assert_eq!(parsed.activity, Activity::Inferred);
+        assert_eq!(parse_bytes(log.lines().nth(1).unwrap().as_bytes()).activity, Activity::Tool);
+    }
+
+    #[test]
+    fn unphased_messages_preserve_turn_state() {
+        let message = r#"{"type":"event_msg","payload":{"type":"agent_message"}}
+{"type":"response_item","payload":{"type":"message","role":"assistant","phase":"unknown"}}"#;
+        assert!(parse_bytes(message.as_bytes()).turn_active);
+        let end = r#"{"type":"event_msg","payload":{"type":"task_complete"}}"#;
+        assert!(!parse_bytes(format!("{end}\n{message}").as_bytes()).turn_active);
+    }
+
+    #[test]
+    fn task_errors_are_never_completion_events() {
+        for (error, expected) in [(r#""failed""#, "failed"), (r#"{"message":"bad","codex_error_info":{}}"#, "bad"),
+            ("{}", t("sessions.unknown_error"))] {
+            let log = format!(r#"{{"type":"event_msg","payload":{{"type":"task_complete","error":{error}}}}}"#);
+            let parsed = parse_bytes(log.as_bytes());
+            assert_eq!(parsed.activity, Activity::Error);
+            assert!(parsed.events[0].meta.is_error && parsed.events[0].text.contains(expected));
+        }
+    }
+
+    #[test]
     fn codex_final_message_respects_pending_tools_and_abort() {
-        let mut log = String::from(r#"{"type":"event_msg","payload":{"type":"agent_message"}}"#);
+        let mut log = String::from(r#"{"type":"event_msg","payload":{"type":"agent_message","phase":"final_answer"}}"#);
         assert!(!parse_bytes(log.as_bytes()).turn_active);
         log.push_str(r#"
 {"type":"response_item","payload":{"type":"function_call","call_id":"b"}}
-{"type":"event_msg","payload":{"type":"agent_message"}}"#);
+{"type":"event_msg","payload":{"type":"agent_message","phase":"final_answer"}}"#);
         assert!(parse_bytes(log.as_bytes()).turn_active);
         log.push_str(r#"
 {"type":"event_msg","payload":{"type":"turn_aborted"}}"#);

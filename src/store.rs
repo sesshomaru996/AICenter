@@ -12,7 +12,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, HashMap},
-    fs, io,
+    fs,
     path::{Path, PathBuf},
 };
 use uuid::Uuid;
@@ -310,14 +310,16 @@ impl Vault {
         serde_json::from_slice(&dpapi::open(&sealed)?).context(crate::i18n::t("store.snapshot"))
     }
 
-    pub fn duplicate(&self, provider: &dyn Provider, live: &Snapshot) -> Result<Option<Uuid>> {
-        let Some(key) = provider.identity(live).key else { return Ok(None) };
-        for profile in self.profiles().iter().filter(|p| p.provider == provider.id()) {
-            if provider.identity(&self.snapshot(profile.id)?).key.as_deref() == Some(&key) {
-                return Ok(Some(profile.id));
-            }
-        }
-        Ok(None)
+    pub fn duplicate(&self, provider: &dyn Provider, live: &Snapshot) -> Option<Uuid> {
+        let key = provider.identity(live).key?;
+        self.profiles().iter().filter(|p| p.provider == provider.id()).find_map(|p| {
+            let saved = self.snapshot(p.id).ok()?;
+            (provider.identity(&saved).key.as_ref() == Some(&key)).then_some(p.id)
+        })
+    }
+
+    pub fn unreadable(&self, provider: ProviderId) -> Vec<&Profile> {
+        self.profiles().iter().filter(|p| p.provider == provider && self.snapshot(p.id).is_err()).collect()
     }
 
     pub fn save(
@@ -413,7 +415,7 @@ impl Vault {
         let Snapshot::Endpoint { config, provider: pid, .. } = &mut saved else { anyhow::bail!(changed) };
         ensure!(*pid == provider.id(), changed);
         *config = set_model(config, false)?;
-        ensure!(self.duplicate(provider, &saved)?.is_none_or(|other| other == id), crate::i18n::t("ui.duplicate_endpoint"));
+        ensure!(self.duplicate(provider, &saved).is_none_or(|other| other == id), crate::i18n::t("ui.duplicate_endpoint"));
         let mut next = self.index.clone();
         let row = next.profiles.iter_mut().find(|p| p.id == id).context(changed)?;
         row.info.model = Some(model.into());
@@ -624,12 +626,19 @@ impl Vault {
         let mut next = self.index.clone();
         let mut tx = Transaction::default();
         let mut destination = self.snapshot(id)?;
-        if let Some(active) = self.active(provider.id()).filter(|&a| self.profile(a).is_ok()) {
-            let saved = self.snapshot(active)?;
-            let identity = provider.identity(&saved);
+        if let Some(profile) = self.active(provider.id()).and_then(|id| self.profile(id).ok()) {
+            let active = profile.id;
             if let Some(live) = expected {
                 let live_identity = provider.identity(live);
-                if identity.key.is_some() && identity.key == live_identity.key {
+                let write_back = match self.snapshot(active) {
+                    Ok(saved) => {
+                        let key = provider.identity(&saved).key;
+                        key.is_some() && key == live_identity.key
+                    }
+                    Err(_) => live_identity.label.is_some() && live_identity.label == profile.label
+                        && self.duplicate(provider, live).is_none(),
+                };
+                if write_back {
                     self.stage_snapshot(&mut tx, active, live)?;
                     let current = next.profiles.iter_mut().find(|p| p.id == active)
                         .context(crate::i18n::t("store.active"))?;
@@ -646,9 +655,6 @@ impl Vault {
                     if active == id {
                         destination = live.clone();
                     }
-                } else if active == id && &saved == live {
-                    // With no stable identity, identical raw snapshots require no write-back.
-                    destination = live.clone();
                 }
             }
         }
@@ -677,13 +683,13 @@ impl Vault {
         ensure!(!self.read_only,crate::i18n::t("store.invalid"));
         self.write_backup(folder, &tx)?;
         let result = tx.commit();
-        prune(&self.backup_root().join(folder))?;
+        prune(&self.backup_root().join(folder));
         result
     }
 
     pub(crate) fn backup_transaction(&self, folder: &str, tx: &Transaction<'_>) -> Result<()> {
         self.write_backup(folder, tx)?;
-        prune(&self.backup_root().join(folder))?;
+        prune(&self.backup_root().join(folder));
         Ok(())
     }
 
@@ -883,21 +889,20 @@ pub fn filter_and_sort_profiles<'a>(
     list
 }
 
-fn prune(root: &Path) -> io::Result<()> {
+fn prune(root: &Path) {
+    let Ok(entries) = fs::read_dir(root) else { return };
     let mut backups = Vec::new();
-    for entry in fs::read_dir(root)? {
-        let entry = entry?;
-        if entry.file_type()?.is_dir() && entry.path().join("backup.dpapi").is_file() {
+    for entry in entries.flatten() {
+        if entry.file_type().is_ok_and(|ty| ty.is_dir()) && entry.path().join("backup.dpapi").is_file() {
             backups.push(entry.path());
         }
     }
     backups.sort_unstable();
     let excess = backups.len().saturating_sub(10);
     for path in backups.into_iter().take(excess) {
-        fs::remove_file(path.join("backup.dpapi"))?;
+        let _ = fs::remove_file(path.join("backup.dpapi"));
         let _ = fs::remove_dir(path);
     }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -990,7 +995,7 @@ mod tests {
         let snap = Snapshot::Endpoint { provider: ProviderId::Codex, auth: Some(br#"{"OPENAI_API_KEY":"fixture-1234"}"#.to_vec()), config: "openai_base_url = 'https://example.test'\nmodel = 'm'\n".into() };
         let id = vault.save_with_active(&codex, None, "Example", snap.clone(), false).unwrap();
         assert_eq!(vault.active(ProviderId::Codex), None);
-        assert_eq!(vault.duplicate(&codex, &snap).unwrap(), Some(id));
+        assert_eq!(vault.duplicate(&codex, &snap), Some(id));
         assert_eq!(vault.profiles()[0].info.auth_kind, "endpoint");
         assert!(!std::fs::read_to_string(root.0.join("profiles.json")).unwrap().contains("fixture-1234"));
     }
@@ -1013,6 +1018,49 @@ mod tests {
         fs::write(&file, b"broken").unwrap();
         assert_eq!(crate::recovery::startup(&root.0), [("profiles.json","recovery.failed")]);
         assert_eq!(fs::read(file).unwrap(), b"broken");
+    }
+
+    #[test]
+    fn locked_backup_does_not_undo_save_or_stop_pruning() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = TestDir::new();
+        let mut vault = Vault::empty(dir.0.clone());
+        let root = vault.backup_root().join("codex");
+        for i in 0..11 {
+            let folder = root.join(format!("{i:02}"));
+            fs::create_dir_all(&folder).unwrap();
+            fs::write(folder.join("backup.dpapi"), b"old").unwrap();
+        }
+        let _lock = fs::OpenOptions::new().read(true).share_mode(0).open(root.join("00/backup.dpapi")).unwrap();
+        let codex = Codex(dir.0.join("live"));
+        let saved = Snapshot::Codex(codex_chatgpt_json("e30", "refresh", "a"));
+        vault.save(&codex, None, "A", saved).unwrap();
+        assert!(!root.join("01").exists());
+        let loaded = Vault::load(dir.0.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&vault.index).unwrap(), serde_json::to_value(&loaded.index).unwrap());
+    }
+
+    #[test]
+    fn switch_past_damaged_active_repairs_only_matching_label() {
+        for matching in [true, false] {
+            let dir = TestDir::new();
+            let codex = Codex(dir.0.clone());
+            let mut vault = Vault::empty(dir.0.join("vault"));
+            let a = Snapshot::Codex(codex_chatgpt_json("eyJlbWFpbCI6InVzZXItYUBleGFtcGxlLmNvbSJ9", "one", "a"));
+            let b = Snapshot::Codex(codex_chatgpt_json("eyJlbWFpbCI6InVzZXItYkBleGFtcGxlLmNvbSJ9", "two", "b"));
+            let active = vault.save(&codex, None, "A", a).unwrap();
+            let target = vault.save_with_active(&codex, None, "B", b.clone(), false).unwrap();
+            fs::write(vault.snapshot_path(active), b"broken").unwrap();
+            assert_eq!(vault.duplicate(&codex, &b), Some(target));
+            assert_eq!(vault.unreadable(ProviderId::Codex)[0].id, active);
+            let email = if matching { "eyJlbWFpbCI6InVzZXItYUBleGFtcGxlLmNvbSJ9" } else { "eyJlbWFpbCI6InVzZXItYkBleGFtcGxlLmNvbSJ9" };
+            fs::write(dir.0.join("auth.json"), codex_chatgpt_json(email, "rotated", "a")).unwrap();
+            let live = codex.capture().unwrap();
+            vault.switch(&codex, target, Some(&live)).unwrap();
+            assert_eq!(vault.snapshot(active).ok(), matching.then_some(live));
+            assert_eq!(vault.active(ProviderId::Codex), Some(target));
+            if !matching { assert!(vault.switch(&codex, active, Some(&b)).is_err()); }
+        }
     }
 
     #[test]
@@ -1041,7 +1089,7 @@ mod tests {
         let id_b = vault.save(&codex, None, "Account B", live_b).unwrap();
 
         // Duplicate detection finds B
-        let dup = vault.duplicate(&codex, &codex.capture().unwrap()).unwrap();
+        let dup = vault.duplicate(&codex, &codex.capture().unwrap());
         assert_eq!(dup, Some(id_b));
 
         // Switch back to A

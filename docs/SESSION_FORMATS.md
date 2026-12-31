@@ -12,19 +12,21 @@ Under `CODEX_HOME` (default `%USERPROFILE%\.codex`), `sessions/**/rollout-*.json
 
 Codex creates `thread-writer-locks/<id>.lock` when a thread opens and removes it on clean exit. If the directory exists but the file is absent, more than two minutes of log silence means the session closed (interrupted if mid-turn). At or below two minutes, or without the directory, absence is inconclusive. An exact Remote run still wins. A running background process alone is not evidence that every thread is active.
 
+Rollouts do not record approval decisions. A pending function call with `sandbox_permissions: "require_escalated"` in its JSON arguments may be waiting for approval. Only its matching output or a turn boundary clears that inference. Commentary starts or continues a turn; only a final answer without pending calls ends it among assistant messages. A non-null `task_complete.error` signals failure, whether a string or an object.
+
 For statistics, use the final token count for a turn. Take cumulative deltas where available, otherwise last-token usage. Subtract cached reads from input and do not add reasoning tokens to output again. Compressed archives and databases are not part of this log index.
 
 ## Claude Code
 
-Under `CLAUDE_CONFIG_DIR` (default `%USERPROFILE%\.claude`), `projects/<encoded-project>/*.jsonl` stores messages. Prefer record fields such as `sessionId`, `cwd`, `timestamp` and `message.model` over reconstructing a path from the directory name. `sessions/<pid>.json` provides a process-to-session hint; match its PID and creation FILETIME (`procStart` or `procStartFt`, string or number). A reused PID is dead. Read only JSON, never the adjacent key files. A live registry can override a stale log: busy starts a turn, idle clears it and waiting means input. User interrupts end turns; sidechains, metadata and local slash commands do not change the main turn, title or pending tools. These records remain in the transcript and their usage counts.
+Under `CLAUDE_CONFIG_DIR` (default `%USERPROFILE%\.claude`), `projects/<encoded-project>/*.jsonl` stores messages. Prefer record fields such as `sessionId`, `cwd`, `timestamp` and `message.model` over reconstructing a path from the directory name. `sessions/<pid>.json` provides a process-to-session hint; match its PID and creation FILETIME (`procStart` or `procStartFt`, string or number). A reused PID is dead. Read only JSON, never the adjacent key files. A live registry can override a stale log: busy starts a turn, idle clears it and waiting means input. User interrupts end turns; sidechains, metadata, compact summaries, local shell records and slash commands do not change the main turn, title or pending tools. These records remain in the transcript and their usage counts.
 
-Claude removes the registry entry on clean exit. If the sessions directory exists but has no matching entry, infer closure only for an inactive turn after more than two minutes of log silence. At or below two minutes, without the directory, or during an active turn, absence is inconclusive because headless runs may not register.
+Claude removes the registry entry on clean exit. Headless runs also register. After more than two minutes of log silence, a missing entry in an accessible registry means an inactive session closed. For an active turn, require a successful process scan with every possible Claude host matched to a live registry entry. Verified helpers such as `--ant-search-server` do not host sessions.
 
 ```json
 {"type":"user","sessionId":"demo","timestamp":"2026-01-01T00:00:00Z","message":{"role":"user","content":"Example question"}}
 ```
 
-Content may be a string or typed blocks including text, thinking, tool use and tool results. A tool result inside a user record is not another human prompt. Usage can distinguish input, output, cache reads and cache creation. The statistics reader deduplicates IDs within a file and treats subagent logs separately.
+Content may be a string or typed blocks including text, thinking, tool use and tool results. A tool result inside a user record is not another human prompt. Unanswered main-thread `AskUserQuestion` and `ExitPlanMode` calls need input until their matching result, a new prompt or an interrupt. Usage can distinguish input, output, cache reads and cache creation. The statistics reader deduplicates IDs within a file and treats subagent logs separately.
 
 ## Antigravity
 
@@ -36,6 +38,8 @@ Inspect `%USERPROFILE%\.gemini` under `antigravity-cli` and `antigravity`. Match
 | `brain/<id>/.system_generated/logs/transcript.jsonl` | Readable events for the timeline, when present. |
 | `presence/<id>.lock` | Activity evidence, not conversation content. |
 | `conversations/<id>.db` | Fallback discovery for conversations without a readable transcript. Do not interpret binary content as JSONL. |
+
+The Windows process scan covers only the CLI. IDE sessions under `antigravity` use the presence lock and exact Remote runs, not the absence of `agy.exe`. A failed tool step does not end the turn; an error message or failed planner response does.
 
 The absence of a transcript does not imply an empty conversation. Model information may be unknown and missing usage can appear as zero.
 
@@ -49,7 +53,7 @@ Viewing and Markdown export use the redacted in-memory transcript from that scan
 
 ## Sessions workspace and isolated launches
 
-The five tabs use the same counts throughout AI Center. **Working** (default) includes running and unclear turns, except explicit requests. **Needs you** holds open approval and input requests. **Open** holds other idle sessions, including completed turns. **Done** holds finished sessions, including those stopped mid-turn. **All sessions** includes all four groups. Errors still flag attention without changing tabs. Projects, History, Favorites and Archive remain available.
+The five tabs use the same counts throughout AI Center. **Working** (default) includes running and unclear turns, except sessions in Needs you. **Needs you** holds open approval and input requests, including possible Codex approvals. **Open** holds other idle sessions, including completed turns. **Done** holds finished sessions, including those stopped mid-turn. **All sessions** includes all four groups. The attention count equals Needs you. Errors retain their labels, colours and alerts without increasing that count. Projects, History, Favorites and Archive remain available.
 
 A held writer/presence lock, a matching Claude PID and creation time, or an in-progress Remote run for the exact tool, instance and session establishes liveness. Live turns stay running and live requests stay visible regardless of age. An unlocked existing lock, a missing or reused registry PID, or a successful scan with no process of that tool means finished, unless positive evidence wins. A background server counts as a process, not proof that any particular session is open. Failed scans reuse the last successful snapshot.
 
@@ -61,7 +65,7 @@ Sessions also reads Codex `archived_sessions` and the CLI homes under `%APPDATA%
 
 Pins, favorites, custom labels, tags and the local archive are stored in `%APPDATA%\AISwitching\session_workspace.json` as local, unencrypted metadata. These actions do not rename, move or delete CLI files. Statistics can still include archived sessions. Historical account labels in Sessions use the switch at session start; Statistics can assign individual events to different accounts. The two views may differ.
 
-For Windows sessions the worker caches parsed metadata, not conversations, by file size and modification time. The selected conversation normally reads a 2 MiB tail, in pages of 50 events. Search and error filtering apply to loaded events only. The export preview lists the sessions to include, not the full text. Exports are limited to 64 MiB and retain paths and potentially sensitive conversation content. Notifications can hide titles, filter event types and apply local quiet hours. Waiting, approval and failure labels require explicit log/registry signals; a tool request is not proof a command is still running.
+For Windows sessions the worker caches parsed metadata, not conversations, by file size and modification time. The selected conversation normally reads a 2 MiB tail, in pages of 50 events. Search and error filtering apply to loaded events only. The export preview lists the sessions to include, not the full text. Exports are limited to 64 MiB and retain paths and potentially sensitive conversation content. Notifications can hide titles, filter event types and apply local quiet hours. Possible Codex approvals are inferred, not confirmed. A tool request is not proof a command is still running.
 
 ## Reading and interpreting results
 

@@ -156,7 +156,7 @@ impl AppCore {
         if !anyway && self.ignored(pid, &key) {
             return Ok(Import::Skipped);
         }
-        let result = if let Some(id) = self.vault.duplicate(provider, &live)? {
+        let result = if let Some(id) = self.vault.duplicate(provider, &live) {
             let saved = self.vault.snapshot(id)?;
             if saved == live || keep_saved(&saved, &live) {
                 self.clear_ignored(pid, &key)?;
@@ -193,7 +193,7 @@ impl AppCore {
         if matches!(snapshot, Snapshot::Agy { possibly_stale: true, .. }) {
             return;
         }
-        let Ok(duplicate) = self.vault.duplicate(self.provider(pid), snapshot) else { return };
+        let duplicate = self.vault.duplicate(self.provider(pid), snapshot);
         let id = duplicate.or_else(|| {
             self.vault.active(pid).filter(|&id| {
                 self.vault.snapshot(id).is_ok_and(|saved| {
@@ -249,7 +249,9 @@ impl AppCore {
             || quota::is_snapshot_token_expired(&live, Utc::now())
             || self.discovery.fingerprints.get(&pid)
                 != Some(&providers::fingerprint("local", &serde_json::to_string(&live)?))
-            || self.vault.duplicate(provider, &live)? != id
+            || self.vault.duplicate(provider, &live) != id
+            || id.is_none() && provider.identity(&live).label.is_some_and(|label|
+                self.vault.unreadable(pid).iter().any(|p| p.label.as_ref() == Some(&label)))
         {
             return Ok(());
         }

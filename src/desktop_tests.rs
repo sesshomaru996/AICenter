@@ -61,7 +61,7 @@ fn codex_login_matches_url_and_key_without_merging_presets() {
         let mut live = preset(url, key);
         let Snapshot::Endpoint { config, .. } = &mut live else { unreachable!() };
         *config = config.replace("aiswitching", "local") + "# local settings";
-        assert_eq!(core.vault.duplicate(&core.codex, &live).unwrap(), None);
+        assert_eq!(core.vault.duplicate(&core.codex, &live), None);
         core.observe(pid, Some(&live));
         assert_eq!(core.displayed_active_id(pid), expected);
     }
@@ -97,7 +97,7 @@ fn quick_model_change_only_updates_the_selected_endpoint() {
         std::fs::write(&path, extra).unwrap();
         vault.change_endpoint_model(provider, &current, "cx/new", Some(&path)).unwrap();
         let live = provider.capture().unwrap();
-        assert_eq!(vault.duplicate(provider, &live).unwrap(), Some(id));
+        assert_eq!(vault.duplicate(provider, &live), Some(id));
         assert_eq!(providers::profile_info(&live).model.as_deref(), Some("cx/new"));
         assert!(std::fs::read_to_string(&path).unwrap().contains("keep"));
         assert!(vault.change_endpoint_model(provider, &current, "stale", Some(&path)).is_err());
@@ -442,7 +442,7 @@ fn discovery_matches_active_agy_credential_across_legacy_and_unified_stores() {
     let id = core.vault.save(&core.agy, None, "Fixture", legacy).unwrap();
     let pid = ProviderId::Agy;
     let live = snapshot(AgySource::Unified, "fixture", true, false);
-    assert_eq!(core.vault.duplicate(&core.agy, &live).unwrap(), None);
+    assert_eq!(core.vault.duplicate(&core.agy, &live), None);
     core.observe(pid, Some(&live));
     assert_eq!(core.displayed_active_id(pid), Some(id));
 
@@ -605,6 +605,12 @@ fn damaged_profile_can_be_deleted() {
     let snapshot = c.vault_root.join("profiles").join(id.to_string()).join("snapshot.dpapi");
     std::fs::write(&snapshot, b"damaged").unwrap();
     assert!(c.vault.snapshot(id).is_err());
+    c.settings.detection = settings::Detection::Auto;
+    for _ in 0..2 {
+        c.refresh_provider_status(ProviderId::Claude);
+        c.reconcile(ProviderId::Claude).unwrap();
+    }
+    assert_eq!(c.vault.profiles().len(), 1);
     c.delete_profile(ProviderId::Claude, id).unwrap();
     assert!(c.vault.profiles().is_empty() && !snapshot.exists());
 }

@@ -881,8 +881,13 @@ pub(super) mod tests {
         run.session_id = Some("native-123".into());
         old.registry.record(&run);
         let mut activity = json!({"sessions":[]});
-        old.registry.overlay_activity(&mut activity, &[run.id].into_iter().collect());
+        old.registry.overlay_activity(&mut activity, &[(run.id, false)].into());
         assert_eq!(activity["sessions"][0]["activity"],"Approval");
+        old.registry.overlay_activity(&mut activity, &[(run.id, true)].into());
+        assert_eq!(activity["sessions"][0]["activity"],"Input");
+        activity["sessions"][0]["activity"] = json!("MaybeApproval");
+        old.registry.overlay_activity(&mut activity, &Default::default());
+        assert_eq!(activity["sessions"][0]["activity"],"MaybeApproval");
         run.output = "fixture response".into();
         run.status = RunStatus::Completed;
         old.registry.record(&run);
@@ -1011,7 +1016,7 @@ pub(super) mod tests {
         assert!(post("/api/pty", json!({"ticket":ticket})).starts_with("HTTP/1.0 404"));
         let result = request(server.address, "GET /api/pty HTTP/1.0\r\n\r\n");
         assert!(result.starts_with("HTTP/1.0 401"), "{result}");
-        assert!(post(&format!("{base}/resize"), json!({"cols":100,"rows":24})).starts_with("HTTP/1.0 200"));
+        assert!(post(&format!("{base}/resize"), json!({"cols":200,"rows":24})).starts_with("HTTP/1.0 200"));
 
         let mut socket = std::net::TcpStream::connect(server.address).unwrap();
         socket.set_read_timeout(Some(Duration::from_secs(5))).unwrap();

@@ -131,7 +131,8 @@ pub fn parse_transcript_bytes(bytes: &[u8]) -> ParsedSession {
         let source = v["source"].as_str().unwrap_or("");
 
         parsed.activity = match (step_type, v["status"].as_str().unwrap_or("")) {
-            (_, "ERROR" | "INVALID") | ("ERROR_MESSAGE", _) => Activity::Error,
+            ("PLANNER_RESPONSE", "ERROR" | "INVALID") | ("ERROR_MESSAGE", _) => Activity::Error,
+            (_, "ERROR" | "INVALID") => Activity::Inferred,
             (_, "WAITING_FOR_APPROVAL") => Activity::Approval,
             (_, "WAITING_FOR_INPUT") => Activity::Input,
             ("PLANNER_RESPONSE", "DONE") if v["tool_calls"].as_array().is_some_and(|a| !a.is_empty()) => Activity::Tool,
@@ -140,7 +141,8 @@ pub fn parse_transcript_bytes(bytes: &[u8]) -> ParsedSession {
             _ => parsed.activity,
         };
         match (step_type, v["status"].as_str().unwrap_or("")) {
-            (_, "ERROR" | "INVALID") | ("ERROR_MESSAGE", _) => parsed.set_turn(false),
+            ("PLANNER_RESPONSE", "ERROR" | "INVALID") | ("ERROR_MESSAGE", _) => parsed.set_turn(false),
+            (_, "ERROR" | "INVALID") => parsed.set_turn(true),
             ("PLANNER_RESPONSE", "DONE") => {
                 parsed.set_turn(v["tool_calls"].as_array().is_some_and(|calls| !calls.is_empty()));
             }
@@ -307,6 +309,15 @@ pub fn scan_sessions(
     let mut seen_ids = HashSet::new();
 
     for root in roots {
+        let presence = |id: &str| {
+            let lock = || lock_liveness(&root.join("presence").join(format!("{id}.lock")), false);
+            // The process scan covers agy.exe, not the Antigravity IDE.
+            if root.ends_with("antigravity") {
+                inputs.session_liveness(ProviderId::Agy, id, lock)
+            } else {
+                inputs.liveness(ProviderId::Agy, id, lock)
+            }
+        };
         let history = read_history(&root);
         let brain_dir = root.join("brain");
         if let Ok(entries) = fs::read_dir(&brain_dir) {
@@ -343,8 +354,7 @@ pub fn scan_sessions(
                     .flatten()
                     .min();
 
-                let lock_path = root.join("presence").join(format!("{id}.lock"));
-                let liveness = inputs.liveness(ProviderId::Agy, &id, || lock_liveness(&lock_path, false));
+                let liveness = presence(&id);
                 let (status, activity) = resolve_state(parsed.turn_active, parsed.activity, liveness, mtime, now);
 
                 let title = hist
@@ -414,8 +424,7 @@ pub fn scan_sessions(
                 .into_iter()
                 .flatten()
                 .max();
-            let lock_path = root.join("presence").join(format!("{id}.lock"));
-            let liveness = inputs.liveness(ProviderId::Agy, &id, || lock_liveness(&lock_path, false));
+            let liveness = presence(&id);
             let (status, activity) = resolve_state(false, Activity::Unknown, liveness, db_mtime, now);
             let title = hist
                 .and_then(|h| h.display.clone())
@@ -487,6 +496,23 @@ mod tests {
     use crate::fsutil::TestDir;
 
     #[test]
+    fn failed_tool_does_not_end_planning() {
+        for status in ["ERROR", "INVALID"] {
+            let step = serde_json::json!({"type":"GENERIC","status":status});
+            let parsed = parse_transcript_bytes(step.to_string().as_bytes());
+            assert!(parsed.turn_active && parsed.events[0].meta.is_error);
+            assert_eq!(parsed.activity, Activity::Inferred);
+            let done = format!("{step}\n{}", r#"{"type":"PLANNER_RESPONSE","status":"DONE"}"#);
+            assert_eq!(parse_transcript_bytes(done.as_bytes()).activity, Activity::Completed);
+            for kind in ["PLANNER_RESPONSE", "ERROR_MESSAGE"] {
+                let error = serde_json::json!({"type":kind,"status":status});
+                let parsed = parse_transcript_bytes(error.to_string().as_bytes());
+                assert!(!parsed.turn_active && parsed.activity == Activity::Error);
+            }
+        }
+    }
+
+    #[test]
     fn parses_agy_fixture_and_handles_partial_sessions() {
         assert_eq!(
             decode_workspace_uri("file:///c%3A/Projects/demo-app").as_deref(),
@@ -524,6 +550,10 @@ mod tests {
         let now = DateTime::from_timestamp(1_900_000_000, 0).unwrap();
         let scanned = scan_sessions(&mut Default::default(), &tmp.0, &Default::default(), now);
         assert_eq!(scanned.len(), 2);
+        let processes = super::super::process::ProcessSnapshot::default();
+        let inputs = super::super::ScanInputs { processes: Some(&processes), ..Default::default() };
+        let scan = || scan_sessions(&mut Default::default(), &tmp.0, &inputs, now);
+        assert!(scan().iter().all(|s| s.liveness == super::super::Liveness::Dead));
 
         let full = scanned
             .iter()
@@ -550,5 +580,10 @@ mod tests {
         assert!(partial_events
             .iter()
             .any(|e| e.text.contains(t("sessions.partial"))));
+
+        fs::rename(cli_dir, tmp.0.join("antigravity")).unwrap();
+        let ide = scan();
+        assert_eq!(ide.len(), 2);
+        assert!(ide.iter().all(|s| s.liveness == super::super::Liveness::Unknown));
     }
 }

@@ -252,7 +252,7 @@ impl SessionSummary {
     pub fn tab(&self) -> SessionTab {
         if self.status == SessionStatus::Finished {
             SessionTab::Done
-        } else if matches!(self.activity, Activity::Approval | Activity::Input) {
+        } else if matches!(self.activity, Activity::Approval | Activity::MaybeApproval | Activity::Input) {
             SessionTab::Waiting
         } else if self.status.busy() {
             SessionTab::Working
@@ -278,7 +278,7 @@ impl SessionSummary {
             // Failures remain actionable even after the process exits.
             (_, Activity::Error) => SessionFilter::Error,
             (SessionStatus::Finished, _) => SessionFilter::Finished,
-            (_, Activity::Approval | Activity::Input) => SessionFilter::Waiting,
+            (_, Activity::Approval | Activity::MaybeApproval | Activity::Input) => SessionFilter::Waiting,
             (_, Activity::Completed) => SessionFilter::Completed,
             (SessionStatus::Uncertain, _) => SessionFilter::Uncertain,
             (SessionStatus::Running, _) => SessionFilter::Running,
@@ -486,14 +486,20 @@ pub struct ScanInputs<'a> {
 
 impl ScanInputs<'_> {
     fn liveness(&self, tool: ProviderId, id: &str, evidence: impl FnOnce() -> Liveness) -> Liveness {
+        let own = self.session_liveness(tool, id, evidence);
+        if !self.wsl && own == Liveness::Unknown && self.processes.is_some_and(|p| !p.has_tool(tool)) {
+            return Liveness::Dead;
+        }
+        own
+    }
+
+    fn session_liveness(&self, tool: ProviderId, id: &str, evidence: impl FnOnce() -> Liveness) -> Liveness {
         if self.wsl { return Liveness::Unknown; }
         let own = evidence();
         if own == Liveness::Alive || (!self.running.is_empty() && self.running.contains(&(tool, self.instance, id.to_owned()))) {
             Liveness::Alive
-        } else if own == Liveness::Dead || self.processes.is_some_and(|p| !p.has_tool(tool)) {
-            Liveness::Dead
         } else {
-            Liveness::Unknown
+            own
         }
     }
 }
@@ -1164,6 +1170,9 @@ mod tests {
                 let mut s = make_summary("s", status, Utc::now());
                 s.activity = activity;
                 assert!(s.in_tab(All));
+                if activity == Activity::Error {
+                    assert!(activity.attention() && !s.in_tab(Waiting));
+                }
                 assert_eq!([Working, Waiting, Open, Done].into_iter().filter(|&t| s.in_tab(t)).count(), 1);
                 assert!(s.external());
                 s.liveness = Liveness::Unknown;
@@ -1278,7 +1287,7 @@ mod tests {
     fn late_requests_alert_once() {
         let now = Utc::now();
         let old = now - chrono::Duration::hours(2);
-        for activity in [Activity::Input, Activity::Approval] {
+        for activity in [Activity::Input, Activity::Approval, Activity::MaybeApproval] {
             let mut monitor = SessionMonitor::default();
             let mut row = make_summary("late", SessionStatus::Finished, old);
             (row.status, row.activity) = resolve_state(true, activity, Liveness::Unknown, Some(old), now);
@@ -1407,6 +1416,7 @@ mod tests {
         for (status, activity, expected) in [
             (Running, Activity::Tool, SessionFilter::Running),
             (Running, Activity::Approval, SessionFilter::Waiting),
+            (Running, Activity::MaybeApproval, SessionFilter::Waiting),
             (Idle, Activity::Input, SessionFilter::Waiting),
             (Idle, Activity::Completed, SessionFilter::Completed),
             (Idle, Activity::Inferred, SessionFilter::Idle),

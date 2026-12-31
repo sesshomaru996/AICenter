@@ -104,6 +104,7 @@ fn identity(name: &str, path: Option<&str>, cmd: Option<&str>) -> Option<(Provid
     let bundled = tool == Claude && path.contains("/claude-code/")
         && (path.contains("/claude-data/") || path.contains("/appdata/roaming/claude/"));
     let helper = matches!(first, "app-server" | "daemon" | "mcp-server" | "--app-server")
+        || (tool == Claude && first == "--ant-search-server")
         || args.split_ascii_whitespace().any(|a| a.contains("pid-update-loop"));
     let codex_app = path.contains("/windowsapps/openai.codex_");
     if (tool == Claude && !bundled && (path.contains("/windowsapps/anthropicpbc.claude_")
@@ -362,6 +363,7 @@ mod tests {
             (r"C:\bin\codex.exe", "codex daemon", Some(Helper)),
             (r"C:\bin\codex.exe", "unrelated.exe", Some(Unverified("ui.unverified"))),
             (r"C:\bin\claude.exe", "claude --pid-update-loop", Some(Helper)),
+            (r"C:\bin\claude.exe", "claude --ant-search-server", Some(Helper)),
             (r"C:\bin\node.exe", "node x/@openai/codex/bin/codex.js", Some(Cli)),
             (r"C:\bin\node.exe", "node server.js x/@openai/codex/bin/codex.js", None),
         ] {

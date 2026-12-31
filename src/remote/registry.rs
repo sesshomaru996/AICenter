@@ -205,7 +205,7 @@ impl Registry {
             .summary()
     }
 
-    pub(super) fn overlay_activity(&self, data: &mut Value, approvals: &std::collections::HashSet<Uuid>) {
+    pub(super) fn overlay_activity(&self, data: &mut Value, approvals: &std::collections::HashMap<Uuid, bool>) {
         let Some(rows) = data["sessions"].as_array_mut() else {
             return;
         };
@@ -216,12 +216,13 @@ impl Registry {
                 continue;
             }
             let row = rows.iter_mut().find(|r| r["tool"] == turn.tool.slug() && r["id"] == id);
-            let approval = approvals.contains(&turn.id);
+            let approval = approvals.get(&turn.id);
             if !turn.active() && turn.indexed {
                 continue;
             }
             let kind = match turn.state.as_str() {
-                "running" if approval => "Approval",
+                "running" if approval == Some(&true) => "Input",
+                "running" if approval.is_some() => "Approval",
                 "running" | "queued" => "Running",
                 "done" => "Completed",
                 "failed" => "Error",
@@ -230,11 +231,11 @@ impl Registry {
             };
             if let Some(row) = row {
                 if turn.active() {
-                    if kind == "Running" && (row["activity"] == "Input" || row["activity"] == "Approval") {
+                    if kind == "Running" && matches!(row["activity"].as_str(), Some("Input" | "Approval" | "MaybeApproval")) {
                         continue;
                     }
                     row["activity"] = json!(kind);
-                    row["tab"] = json!(if approval { sessions::SessionTab::Waiting } else { sessions::SessionTab::Working });
+                    row["tab"] = json!(if approval.is_some() { sessions::SessionTab::Waiting } else { sessions::SessionTab::Working });
                     row["status"] = json!("Running");
                 }
             } else {

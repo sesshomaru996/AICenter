@@ -966,7 +966,7 @@ impl App {
                 .iter()
                 .filter(|s| {
                     s.in_tab(sessions::SessionTab::Working)
-                        || s.activity.attention() && s.status != SessionStatus::Finished
+                        || s.in_tab(sessions::SessionTab::Waiting)
                 })
                 .count();
             let terminals = self.core.lock().unwrap().terminals.len();

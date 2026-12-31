@@ -341,8 +341,10 @@ impl SessionControl {
         }
         true
     }
-    pub(super) fn approvals(&self) -> HashSet<Uuid> {
-        self.state.lock().unwrap().entries.values().filter(|e| e.run.approval.is_some()).map(|e| e.run.id).collect()
+    pub(super) fn approvals(&self) -> HashMap<Uuid, bool> {
+        self.state.lock().unwrap().entries.values().filter_map(|e| {
+            Some((e.run.id, e.run.approval.as_ref()?["kind"] == "question"))
+        }).collect()
     }
     pub fn get_run(&self, id: Uuid) -> Option<Run> { self.state.lock().unwrap().entries.get(&id).map(Self::snapshot) }
     pub(super) fn session_run(&self, session: &sessions::SessionSummary) -> Option<Run> {
@@ -476,7 +478,7 @@ mod process_tests {
     fn global_limit_and_running_cancel() {
         let root = crate::fsutil::TestDir::new();
         let c = control(&root.0);
-        let ids: Vec<_> = (0..5).map(|i| fake(&c, &format!("{i}"), r"%SystemRoot%\System32\ping.exe -n 4 127.0.0.1 >nul").unwrap()).collect();
+        let ids: Vec<_> = (0..5).map(|i| fake(&c, &format!("{i}"), r"%SystemRoot%\System32\ping.exe -n 9 127.0.0.1 >nul").unwrap()).collect();
         assert_eq!(ids.iter().filter(|id| c.get_run(**id).unwrap().status == RunStatus::Running).count(), 4);
         assert_eq!(c.get_run(ids[4]).unwrap().status, RunStatus::Queued);
         assert!(c.cancel(ids[0]));

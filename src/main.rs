@@ -644,6 +644,21 @@ impl AppCore {
         model
     }
 
+    fn duplicate_profile(&self, provider: &dyn Provider, snapshot: &Snapshot) -> Option<(Uuid, String)> {
+        let id = self.vault.duplicate(provider, snapshot)?;
+        self.vault.profiles().iter().find(|p| p.id == id).map(|p| (id, p.name.clone()))
+    }
+
+    fn account_success(&mut self, pid: ProviderId, message: String) {
+        let unreadable = self.vault.unreadable(pid);
+        if unreadable.is_empty() {
+            self.set_notice(NoticeKind::Success, message);
+        } else {
+            let names = unreadable.iter().map(|p| p.display_name()).collect::<Vec<_>>().join(", ");
+            self.set_notice(NoticeKind::Warning, format!("{message} {}", tr!("main.unreadable", names=names)));
+        }
+    }
+
     fn commit_switch(&mut self, pid: ProviderId, id: Uuid, live: Option<&Snapshot>) -> anyhow::Result<String> {
         let profile_name = self
             .vault
@@ -674,10 +689,7 @@ impl AppCore {
                 } else {
                     tr!("main.switched", name=&profile_name)
                 };
-                self.set_notice(
-                    NoticeKind::Success,
-                    message,
-                );
+                self.account_success(pid, message);
                 Ok(profile_name)
             }
             Err(err) => {
@@ -884,26 +896,7 @@ impl App {
             };
             let mut suggested_name = suggested_profile_name(provider, &live);
 
-            let duplicate = match core.vault.duplicate(provider, &live) {
-                Ok(Some(dup_id)) => core
-                    .vault
-                    .profiles()
-                    .iter()
-                    .find(|p| p.id == dup_id)
-                    .map(|p| (dup_id, p.name.clone())),
-                Ok(None) => None,
-                Err(err) => {
-                    if pid == ProviderId::Agy {
-                        self.modal = Some(Modal::AgySaveError(tr!("ui.agy_vault_check", error = err)));
-                    }
-                    drop(core);
-                    self.core.lock().unwrap().set_notice(
-                        NoticeKind::Error,
-                        tr!("main.duplicate_error", error=format!("{err:#}")),
-                    );
-                    return;
-                }
-            };
+            let duplicate = core.duplicate_profile(provider, &live);
             if pid == ProviderId::Agy {
                 suggested_name = core.vault.agy_label(&live, Some(suggested_name)).unwrap_or_default();
             }
@@ -912,7 +905,7 @@ impl App {
 
         if duplicate.is_none() {
             let mut core = self.core.lock().unwrap();
-            if core.provider(pid).capture().ok().as_ref()!=Some(&live) || !matches!(core.vault.duplicate(core.provider(pid),&live),Ok(None)){
+            if core.provider(pid).capture().ok().as_ref()!=Some(&live) || core.vault.duplicate(core.provider(pid),&live).is_some(){
                 core.set_notice(NoticeKind::Warning,t("fsutil.changed"));
                 return;
             }
@@ -1083,60 +1076,29 @@ impl App {
                     if matches!(self.modal, Some(Modal::AddAccount { .. })) {
                         self.modal = None;
                     }
-                    let (suggested_name, duplicate) = {
-                        let mut core = self.core.lock().unwrap();
-                        let prov = core.provider(provider);
-                        let suggested = suggested_profile_name(prov, &snapshot);
-                        let dup = match core.vault.duplicate(prov, &snapshot) {
-                            Ok(Some(dup_id)) => core
-                                .vault
-                                .profiles()
-                                .iter()
-                                .find(|p| p.id == dup_id)
-                                .map(|p| (dup_id, p.name.clone())),
-                            Ok(None) => None,
-                            Err(err) => {
-                                core.set_notice(
-                                    NoticeKind::Error,
-                                    tr!("main.check_error", error=format!("{err:#}")),
-                                );
-                                return;
-                            }
-                        };
-                        (suggested, dup)
-                    };
-
-                    if duplicate.is_none() {
-                        let model = {
-                            let mut core = self.core.lock().unwrap();
-                            if !matches!(core.vault.duplicate(core.provider(provider),&snapshot),Ok(None)){
-                                core.set_notice(NoticeKind::Warning,t("fsutil.changed"));return;
-                            }
-                            let result = core.save_explicit(provider, None, &suggested_name, snapshot, false);
-                            core.refresh_provider_status(provider);
-                            if let Ok(id)=&result{self.desk.new_accounts.push(*id);}
-                            match result {
-                                Ok(_) => core.set_notice(
-                                    NoticeKind::Success,
-                                    tr!("main.added", name=suggested_name),
-                                ),
-                                Err(err) => core.set_notice(
-                                    NoticeKind::Error,
-                                    tr!("main.add_error", error=format!("{err:#}")),
-                                ),
-                            }
-                            core.tray_model()
-                        };
-                        sync_tray_model(&self.tray, model);
-                        self.login_session = None;
+                    self.login_session = None;
+                    let mut core = self.core.lock().unwrap();
+                    let prov = core.provider(provider);
+                    let suggested_name = suggested_profile_name(prov, &snapshot);
+                    let duplicate = core.duplicate_profile(prov, &snapshot);
+                    if duplicate.is_some() {
+                        self.modal = Some(Modal::SaveCurrent { provider, snapshot, duplicate, activate: false });
                     } else {
-                        self.login_session = None;
-                        self.modal = Some(Modal::SaveCurrent {
-                            provider,
-                            snapshot,
-                            duplicate,
-                            activate: false,
-                        });
+                        let result = core.save_explicit(provider, None, &suggested_name, snapshot.clone(), false);
+                        core.refresh_provider_status(provider);
+                        match result {
+                            Ok(id) => {
+                                self.desk.new_accounts.push(id);
+                                core.account_success(provider, tr!("main.added", name=suggested_name));
+                            }
+                            Err(err) => {
+                                core.set_notice(NoticeKind::Error, tr!("main.add_error", error=format!("{err:#}")));
+                                self.modal = Some(Modal::SaveCurrent { provider, snapshot, duplicate: None, activate: false });
+                            }
+                        }
+                        let model = core.tray_model();
+                        drop(core);
+                        sync_tray_model(&self.tray, model);
                     }
                 }
                 LoginState::Cancelled if !self.login_handled => {
@@ -2367,6 +2329,17 @@ impl App {
                             close_modal |= crate::ui_theme::button(ui, t("ui.cancel")).clicked();
                         });
                         close_modal |= response.cancelled;
+                    } else {
+                        let name = suggested_profile_name(self.core.lock().unwrap().provider(*provider), snapshot);
+                        let response = ui_theme::dialog(ctx, "save_current".into(), t("ui.save_current"), |ui| {
+                            ui.label(&name);
+                        }, |ui| {
+                            if ui.add(ui_theme::primary_button(t("ui.retry"))).clicked() {
+                                action_save = Some((*provider, None, name.clone(), snapshot.clone(), *activate));
+                            }
+                            close_modal |= crate::ui_theme::button(ui, t("ui.cancel")).clicked();
+                        });
+                        close_modal |= response.cancelled;
                     }
                 }
                 Modal::EditProfile {
@@ -2814,7 +2787,7 @@ impl App {
             {
                 let mut core = self.core.lock().unwrap();
                 if (activate && core.provider(pid).capture().ok().as_ref()!=Some(&snapshot))
-                    || !matches!(core.vault.duplicate(core.provider(pid),&snapshot),Ok(id) if id==existing_id) {
+                    || core.vault.duplicate(core.provider(pid),&snapshot) != existing_id {
                     core.set_notice(NoticeKind::Warning,t("fsutil.changed"));
                     return;
                 }
@@ -2822,7 +2795,10 @@ impl App {
                 core.refresh_provider_status(pid);
                 if let Ok(id)=&result{self.desk.new_accounts.push(*id);}
                 match result {
-                    Ok(_) => core.set_notice(NoticeKind::Success, tr!("ui.profile_saved", name = name)),
+                    Ok(_) => {
+                        self.modal = None;
+                        core.account_success(pid, tr!("ui.profile_saved", name = name));
+                    }
                     Err(err) => {
                         if pid == ProviderId::Agy {
                             self.modal = Some(Modal::AgySaveError(tr!("ui.agy_vault_save", error = err)));
@@ -2839,7 +2815,7 @@ impl App {
                 let res = (|| -> anyhow::Result<()> {
                     let snapshot = manual_endpoint(pid, &name, &url, &key, &model)?;
                     anyhow::ensure!(
-                        core.vault.duplicate(core.provider(pid), &snapshot)?.is_none(),
+                        core.vault.duplicate(core.provider(pid), &snapshot).is_none(),
                         "{}", t("ui.duplicate_endpoint")
                     );
                     core.save_explicit(pid, None, &name, snapshot, false)?;
@@ -3155,7 +3131,7 @@ fn refresh_session_worker_once(
     let stats = sessions::compute_stats(&scanned);
     let changed={
         let mut c=core.lock().unwrap();
-        let attention=scanned.iter().filter(|s|s.activity.attention() && s.status!=SessionStatus::Finished).count();
+        let attention=stats.counts.waiting;
         let changed=c.running_count!=stats.counts.working || c.attention_count!=attention;
         c.running_count=stats.counts.working;
         c.attention_count=attention;

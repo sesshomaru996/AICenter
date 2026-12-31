@@ -474,7 +474,7 @@ fn claude_for_quota(
             if !claude_refresh::inactive_candidate(mode, &snapshot, Utc::now()) {
                 return Ok(snapshot);
             }
-            let store = LiveStore { vault, claude, logs, id };
+            let mut store = LiveStore { vault, claude, logs, id };
             let _lock = instance::SingleInstance::acquire(claude_refresh::MUTEX_NAME)
                 .map_err(|_| Failure::Local)?
                 .ok_or(Failure::Busy)?;

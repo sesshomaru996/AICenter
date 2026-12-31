@@ -4,6 +4,10 @@ The v1–v3 headings describe development milestones, not published package vers
 
 ## Unreleased
 
+- Keep account saves and switches working when old backups cannot be deleted or another saved login is damaged. Warn about skipped accounts and keep fresh logins available for retry.
+- Show possible Codex approvals and unanswered Claude questions in Needs you. Match desktop and web attention counts to that tab while keeping error alerts.
+- Correct session status for quiet Claude runs, Antigravity IDE sessions, failed tools and Codex turn endings.
+
 - Find Codex, Claude Code and Antigravity CLIs installed while AI Center is running, and check Antigravity's install folder as well as PATH.
 - When only Claude Desktop is installed, Quota says so and shows its account and last recorded usage. Switching accounts still needs a Claude Code login.
 - Add several allowed folders at once in Settings → MCP. The new list shows each folder's name and path, and marks folders that are missing or already covered by another one.

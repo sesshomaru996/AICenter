@@ -84,6 +84,7 @@ pub enum Activity {
     Inferred,
     Tool,
     Approval,
+    MaybeApproval,
     Input,
     Completed,
     Interrupted,
@@ -98,6 +99,7 @@ impl Activity {
             Self::Inferred => status.label(),
             Self::Tool => t("sx.tool"),
             Self::Approval => t("sx.approval"),
+            Self::MaybeApproval => t("sx.maybe_approval"),
             Self::Input => t("sx.input"),
             Self::Interrupted => t("sessions.interrupted"),
             Self::Completed => t("sessions.complete"),
@@ -107,11 +109,11 @@ impl Activity {
     }
 
     pub fn live_only(self) -> bool {
-        matches!(self, Self::Tool | Self::Approval | Self::Input)
+        matches!(self, Self::Tool | Self::Approval | Self::MaybeApproval | Self::Input)
     }
 
     pub fn attention(self) -> bool {
-        matches!(self, Self::Approval | Self::Input | Self::Error)
+        matches!(self, Self::Approval | Self::MaybeApproval | Self::Input | Self::Error)
     }
 }
 

@@ -33,7 +33,7 @@ impl LiveStore<'_> {
         format!("{BACKUP_GROUP}/{}", self.id)
     }
 
-    fn check_unused(&self, saved: &Snapshot, refresh: &str) -> anyhow::Result<()> {
+    pub(super) fn check_unused(&self, saved: &Snapshot, refresh: &str, skipped: &mut bool) -> anyhow::Result<()> {
         check_home(self.claude, saved, refresh)?;
         let default = self.claude.home.join(".claude");
         if self.claude.config != default {
@@ -50,11 +50,13 @@ impl LiveStore<'_> {
         }
         for profile in self.vault.profiles() {
             if profile.provider == ProviderId::Claude && profile.id != self.id {
-                let other = self.vault.snapshot(profile.id)?;
-                if let Snapshot::Claude { credentials, .. } = other {
-                    let data = parse(&credentials)?;
-                    anyhow::ensure!(token(&data["claudeAiOauth"]["refreshToken"]) != Some(refresh), "in use");
-                }
+                let other = self.vault.snapshot(profile.id);
+                if matches!(other, Ok(Snapshot::Endpoint { .. })) { continue; }
+                let Some(data) = other.ok().as_ref().and_then(credentials) else {
+                    *skipped = true;
+                    continue;
+                };
+                anyhow::ensure!(token(&data["claudeAiOauth"]["refreshToken"]) != Some(refresh), "in use");
             }
         }
         Ok(())
@@ -66,22 +68,29 @@ impl LiveStore<'_> {
         self.vault.backup_transaction(&self.group(), &tx)
     }
 
-    pub fn begin_inactive(&self, saved: &Snapshot, now: DateTime<Utc>) -> Result<Request, Failure> {
+    pub fn begin_inactive(&mut self, saved: &Snapshot, now: DateTime<Utc>) -> Result<Request, Failure> {
         let data = credentials(saved).ok_or(Failure::Local)?;
         let oauth = &data["claudeAiOauth"];
         let refresh = token(&oauth["refreshToken"]).filter(|s| !s.trim().is_empty()).ok_or(Failure::Local)?;
         if rejected(self.vault, self.id, saved)? {
             return Err(Failure::SignIn);
         }
-        let check = || {
-            if self.vault.active(ProviderId::Claude) == Some(self.id)
-                || self.vault.snapshot(self.id).as_ref().ok() != Some(saved)
+        let mut warned = false;
+        let mut check = |store: &mut Self| {
+            if store.vault.active(ProviderId::Claude) == Some(store.id)
+                || store.vault.snapshot(store.id).as_ref().ok() != Some(saved)
             {
                 return Err(Failure::Changed);
             }
-            self.check_unused(saved, refresh).map_err(|_| Failure::InUse)
+            let mut skipped = false;
+            let result = store.check_unused(saved, refresh, &mut skipped);
+            if skipped && !warned {
+                store.log(LogLevel::Warn, "quota.claude_refresh.skipped");
+                warned = true;
+            }
+            result.map_err(|_| Failure::InUse)
         };
-        check()?;
+        check(self)?;
         if self.last_backup().map_err(|_| Failure::Local)?
             .is_some_and(|last| now - last < chrono::Duration::seconds(COOLDOWN.as_secs() as i64))
         {
@@ -89,7 +98,7 @@ impl LiveStore<'_> {
         }
         let request = request(oauth, refresh);
         self.backup_saved(saved).map_err(|_| Failure::Local)?;
-        check()?;
+        check(self)?;
         Ok(request)
     }
 
