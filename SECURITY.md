@@ -2,7 +2,7 @@
 
 ## Report privately
 
-Use [GitHub private vulnerability reporting](https://github.com/sesshomaru996/AISwitching/security/advisories/new) if enabled. If unavailable, ask the maintainer for a private reporting channel without publishing vulnerability details. Do not post a public exploit, live credential or original log.
+Use [GitHub private vulnerability reporting](https://github.com/sesshomaru996/AICenter/security/advisories/new) if enabled. If unavailable, ask the maintainer for a private reporting channel without publishing vulnerability details. Do not post a public exploit, live credential or original log.
 
 Include the affected revision, Windows and CLI versions, expected security boundary, impact and minimal steps using invented data. Never send tokens, device codes, vaults, passphrases, real transcripts or identifying screenshots, even in private.
 

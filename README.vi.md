@@ -21,8 +21,8 @@ flowchart LR
 Dùng Windows 10/11 x64. Tự cài các CLI chính thức cần quản lý và thêm vào `PATH`. Để biên dịch từ mã nguồn, cài Git và [Rust qua rustup](https://rustup.rs/), rồi chạy trong PowerShell:
 
 ```powershell
-git clone https://github.com/sesshomaru996/AISwitching.git
-cd AISwitching
+git clone https://github.com/sesshomaru996/AICenter.git
+cd AICenter
 rustup toolchain install stable-x86_64-pc-windows-gnu
 cargo +stable-x86_64-pc-windows-gnu build --release --locked
 .\target\release\ai-center.exe

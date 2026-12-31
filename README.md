@@ -21,8 +21,8 @@ flowchart LR
 Use Windows 10/11 x64. Install the official CLIs you want to manage and make them available on `PATH`. AI Center does not install them. To build from source, install Git and [Rust via rustup](https://rustup.rs/), then run in PowerShell:
 
 ```powershell
-git clone https://github.com/sesshomaru996/AISwitching.git
-cd AISwitching
+git clone https://github.com/sesshomaru996/AICenter.git
+cd AICenter
 rustup toolchain install stable-x86_64-pc-windows-gnu
 cargo +stable-x86_64-pc-windows-gnu build --release --locked
 .\target\release\ai-center.exe
