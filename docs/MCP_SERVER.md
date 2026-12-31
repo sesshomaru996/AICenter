@@ -45,7 +45,7 @@ Privacy mode shows account aliases and hides job labels. It also hides folders a
 | standard (default) | your Codex default | medium |
 | heavy | gpt-6.2-astra | high |
 
-A Codex model is used only if it is in your account's model list (`models_cache.json`). Antigravity keeps its default model unless the client passes **model**. A **model** or **effort** you pass applies to the requested agent only. If a CLI refuses a model or effort, the job runs once more with the CLI defaults.
+A Codex model is used only if it is in your account's model list (`models_cache.json`, or the file set as `model_catalog_json` in Codex's `config.toml`). A gateway prefix such as `codex/` is kept. Antigravity keeps its default model unless the client passes **model**. A **model** or **effort** you pass applies to the requested agent only. If a CLI refuses a model or effort, the job runs once more with the CLI defaults.
 
 ## The Claude Code skill
 

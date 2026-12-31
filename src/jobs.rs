@@ -164,6 +164,23 @@ fn lock(path: &Path) -> Result<File> {
     file.lock()?;
     Ok(file)
 }
+/// Windows refuses to replace a file while another process reads it, and the reverse.
+/// Waiting clients read often, so try again for up to two seconds.
+fn retry<T, E>(mut f: impl FnMut() -> Result<T, E>, give_up: impl Fn(&E) -> bool) -> Result<T, E> {
+    let start = Instant::now();
+    loop {
+        match f() {
+            Err(e) if !give_up(&e) && start.elapsed() < Duration::from_secs(2) => {
+                thread::sleep(Duration::from_millis(10))
+            }
+            result => return result,
+        }
+    }
+}
+fn read_state(path: &Path) -> Option<Record> {
+    let bytes = retry(|| fs::read(path), |e| e.kind() == std::io::ErrorKind::NotFound).ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
 impl Record {
     pub fn active(&self) -> bool {
         matches!(self.state.as_str(), "running" | "queued")
@@ -174,10 +191,8 @@ impl Record {
             .max(0)
     }
     fn save(&self, home: &Path) -> Result<()> {
-        fsutil::atomic_write(
-            &dir(home, self.id).join("state.json"),
-            &serde_json::to_vec(self)?,
-        )
+        let (path, bytes) = (dir(home, self.id).join("state.json"), serde_json::to_vec(self)?);
+        retry(|| fsutil::atomic_write(&path, &bytes), |_| false)
     }
     fn finish(&mut self, state: &str, reason: &str) {
         self.state = state.into();
@@ -229,13 +244,13 @@ impl Record {
 }
 fn load(home: &Path, id: Uuid) -> Option<Record> {
     let path = dir(home, id).join("state.json");
-    let mut r: Record = serde_json::from_slice(&fs::read(&path).ok()?).ok()?;
+    let mut r = read_state(&path)?;
     if r.id != id {
         return None;
     }
     if r.active() && !r.supervisor.alive() {
         // The final write can precede process exit by a single scheduling slice.
-        r = serde_json::from_slice(&fs::read(path).ok()?).ok()?;
+        r = read_state(&path)?;
         if r.active() {
             r.finish("lost", "Supervisor exited");
             r.ended = Some(r.activity);
@@ -316,16 +331,20 @@ fn plain(value: &str) -> bool {
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || "._-:/".contains(c))
 }
-/// Codex lists the models this account can use in its own cache.
-fn codex_has(paths: &AppPaths, model: &str) -> bool {
-    fs::read(paths.codex_home.join("models_cache.json"))
+/// The name this Codex setup uses for `model`, if it can run it. A `model_catalog_json`
+/// in the Codex config replaces its own cache, and a gateway may add a prefix to names.
+fn codex_model(paths: &AppPaths, model: &str) -> Option<String> {
+    let catalog = fs::read_to_string(paths.codex_home.join("config.toml"))
         .ok()
-        .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
-        .is_some_and(|v| {
-            v["models"]
-                .as_array()
-                .is_some_and(|m| m.iter().any(|m| m["slug"] == model))
-        })
+        .and_then(|s| s.parse::<toml_edit::DocumentMut>().ok())
+        .and_then(|d| Some(PathBuf::from(d.get("model_catalog_json")?.as_str()?)))
+        .unwrap_or_else(|| paths.codex_home.join("models_cache.json"));
+    let list: serde_json::Value = serde_json::from_slice(&fs::read(catalog).ok()?).ok()?;
+    let slugs = || list["models"].as_array().into_iter().flatten().filter_map(|m| m["slug"].as_str());
+    slugs()
+        .find(|s| *s == model)
+        .or_else(|| slugs().find(|s| plain(s) && s.rsplit('/').next() == Some(model)))
+        .map(str::to_owned)
 }
 /// Model and reasoning effort for one attempt. `None` leaves the CLI default.
 fn pick(paths: &AppPaths, r: &Record, agent: ProviderId) -> (Option<String>, Option<String>) {
@@ -340,12 +359,12 @@ fn pick(paths: &AppPaths, r: &Record, agent: ProviderId) -> (Option<String>, Opt
         (ProviderId::Codex, Level::Heavy) => Some("gpt-6.2-astra"),
         _ => None,
     }
-    .filter(|m| codex_has(paths, m));
+    .and_then(|m| codex_model(paths, m));
     (
         r.model
             .clone()
             .filter(|_| own)
-            .or(model.map(str::to_owned)),
+            .or(model),
         r.effort
             .clone()
             .filter(|_| own)
@@ -1221,6 +1240,26 @@ mod tests {
         let remaining = recent(&temp.0);
         assert_eq!(remaining.len(), 1);
         assert!(remaining[0].active());
+    }
+    #[test]
+    fn saves_while_others_read() {
+        let temp = fsutil::TestDir::new();
+        let r = samples().remove(1);
+        r.save(&temp.0).unwrap();
+        let done = AtomicBool::new(false);
+        thread::scope(|s| {
+            for _ in 0..2 {
+                s.spawn(|| {
+                    while !done.load(Ordering::Relaxed) {
+                        assert!(load(&temp.0, r.id).is_some());
+                        thread::sleep(Duration::from_millis(1));
+                    }
+                });
+            }
+            let failed = (0..30).filter(|_| r.save(&temp.0).is_err()).count();
+            done.store(true, Ordering::Relaxed);
+            assert_eq!(failed, 0);
+        });
     }
     #[test]
     fn errors_and_resets() {

@@ -189,6 +189,14 @@ fn handoff(h: &Home, b: &mut Client, repo: &Path) {
         let (_, done) = finish(b, args);
         assert_eq!(done["result"], flags, "{done}");
     }
+    // A custom catalogue replaces the cache, and its gateway prefix is kept.
+    let catalog = h.0.join("catalog.json");
+    fs::write(&catalog, r#"{"models":[{"slug":"codex/gpt-6-luna"}]}"#).unwrap();
+    let config = h.0.join(".codex/config.toml");
+    fs::write(&config, format!("model_catalog_json = '{}'", catalog.display())).unwrap();
+    let (_, done) = finish(b, json!({"task":"echo","level":"light"}));
+    assert_eq!(done["result"], "flags -m codex/gpt-6-luna -c model_reasoning_effort=low", "{done}");
+    fs::remove_file(config).unwrap();
     assert_eq!(ask(b, json!({"model":"-x y"}))["isError"], true);
     let (_, done) = finish(b, json!({"task":"echo badflag"}));
     assert_eq!(done["state"], "done", "{done}");
