@@ -4,6 +4,7 @@ The v1–v3 headings describe development milestones, not published package vers
 
 ## Unreleased
 
+- Delegated jobs switch between Codex and Antigravity when one cannot work, pick model and effort by task level, can be waited on with `mcp-wait`, and ask you before Claude takes over. A matching Claude Code skill is installed with the MCP server.
 - Find Codex, Claude Code and Antigravity CLIs installed while AI Center is running, and check Antigravity's install folder as well as PATH.
 - When only Claude Desktop is installed, Quota says so and shows its account and last recorded usage. Switching accounts still needs a Claude Code login.
 - Add several allowed folders at once in Settings → MCP. The new list shows each folder's name and path, and marks folders that are missing or already covered by another one.

@@ -19,6 +19,14 @@ fn tool(name: &str, args: Value) -> Value {
     json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":name,"arguments":args}})
 }
 impl Home {
+    /// Drops finished jobs, and with them their cooldowns.
+    fn forget(&self) {
+        for job in fs::read_dir(self.0.join(".ai-center/jobs")).unwrap().flatten() {
+            if job.path().is_dir() {
+                fs::remove_dir_all(job.path()).unwrap();
+            }
+        }
+    }
     fn cmd(&self, exe: &Path) -> Command {
         let mut c = Command::new(exe);
         let home = &self.0;
@@ -93,7 +101,7 @@ impl Client {
         v["result"].clone()
     }
     fn start_job(&mut self, agent: &str, folder: &Path, task: &str) -> Value {
-        let v=self.call("delegate",json!({"agent":agent,"folder":folder,"task":task,"mode":if task.contains("edit"){"write"}else{"read"}}));
+        let v=self.call("delegate",json!({"agent":agent,"folder":folder,"task":task,"fallback":false,"mode":if task.contains("edit"){"write"}else{"read"}}));
         assert_eq!(v["isError"], false, "{v}");
         v["structuredContent"]["id"].clone()
     }
@@ -129,6 +137,89 @@ impl Drop for Client {
             panic!("server did not exit on EOF")
         }
     }
+}
+fn handoff(h: &Home, b: &mut Client, repo: &Path) {
+    let ask = |b: &mut Client, args: Value| {
+        let mut all = json!({"agent":"codex","folder":repo,"task":"read"});
+        for (k, v) in args.as_object().unwrap() {
+            all[k] = v.clone();
+        }
+        b.call("delegate", all)
+    };
+    let finish = |b: &mut Client, args: Value| {
+        let v = ask(b, args);
+        assert_eq!(v["isError"], false, "{v}");
+        let started: Value =
+            serde_json::from_str(v["content"][0]["text"].as_str().unwrap()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let v = b.call("job", json!({"id":started["id"],"wait_seconds":3}));
+            let status: Value =
+                serde_json::from_str(v["content"][0]["text"].as_str().unwrap()).unwrap();
+            if !matches!(status["state"].as_str(), Some("queued" | "running")) {
+                return (started, status);
+            }
+            assert!(Instant::now() < deadline, "{status}");
+        }
+    };
+    // A cooling agent is skipped before it starts, or refused without a fallback.
+    let (started, done) = finish(b, json!({"task":"echo"}));
+    assert_eq!(started["agent"], "agy", "{started}");
+    assert!(started["switched_because"].as_str().unwrap().contains("cooling"));
+    assert_eq!(done["result"], "flags --effort medium", "{done}");
+    let v = ask(b, json!({"fallback":false})).to_string();
+    assert!(v.contains("ask whether Claude"), "{v}");
+
+    // Level and caller choice set the model and effort.
+    h.forget();
+    fs::create_dir_all(h.0.join(".codex")).unwrap();
+    fs::write(
+        h.0.join(".codex/models_cache.json"),
+        r#"{"models":[{"slug":"gpt-6-luna"}]}"#,
+    )
+    .unwrap();
+    for (args, flags) in [
+        (json!({"level":"light"}), "flags -m gpt-6-luna -c model_reasoning_effort=low"),
+        // Not in this account's catalogue, so the CLI default stays.
+        (json!({"level":"heavy"}), "flags -c model_reasoning_effort=high"),
+        (json!({"model":"gpt-x","effort":"xhigh"}), "flags -m gpt-x -c model_reasoning_effort=xhigh"),
+    ] {
+        let mut args = args;
+        args["task"] = json!("echo");
+        let (_, done) = finish(b, args);
+        assert_eq!(done["result"], flags, "{done}");
+    }
+    assert_eq!(ask(b, json!({"model":"-x y"}))["isError"], true);
+    let (_, done) = finish(b, json!({"task":"echo badflag"}));
+    assert_eq!(done["state"], "done", "{done}");
+    assert_eq!(done["result"].as_str().unwrap().trim(), "flags");
+
+    // Out of quota midway: the other agent finishes, without the caller's model.
+    h.forget();
+    let (_, done) = finish(b, json!({"task":"echo limitcodex edit","mode":"write","model":"gpt-x"}));
+    assert_eq!(done["state"], "done", "{done}");
+    assert_eq!(done["agent"], "agy");
+    assert_eq!(done["result"], "flags --effort medium");
+    assert_eq!(done["attempts"][0]["state"], "no_quota");
+    assert!(done["next"].is_null());
+
+    // Both out: the caller is told to ask the user, then nothing more starts.
+    h.forget();
+    let (started, done) = finish(b, json!({"task":"limitboth"}));
+    assert_eq!(done["state"], "no_quota", "{done}");
+    assert!(done["next"].as_str().unwrap().contains("codex: no_quota; agy: no_quota"));
+    assert!(ask(b, json!({})).to_string().contains("ask whether Claude"));
+
+    // The wait command blocks and prints the result.
+    let wait = |id: &str| h.cmd(Path::new(EXE)).args(["mcp-wait", id]).output().unwrap();
+    assert!(started["wait"].as_str().unwrap().contains("mcp-wait"));
+    let out = wait(started["id"].as_str().unwrap());
+    assert_eq!(out.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&out.stdout).contains("\"state\":\"no_quota\""));
+    assert_eq!(wait(&uuid::Uuid::new_v4().to_string()).status.code(), Some(2));
+    h.forget();
+    let (started, _) = finish(b, json!({"task":"echo"}));
+    assert_eq!(wait(started["id"].as_str().unwrap()).status.code(), Some(0));
 }
 #[test]
 fn local_stdio() {
@@ -181,7 +272,7 @@ fn local_stdio() {
         a.send(json!({"jsonrpc":"2.0","method":"notifications/initialized"}));
     }
     let list = a.rpc(json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}));
-    assert!(list.to_string().len() < 2500);
+    assert!(list.to_string().len() < 3500);
     assert_eq!(
         list["result"]["tools"]
             .as_array()
@@ -296,15 +387,23 @@ fn local_stdio() {
         ("codex", "quota", "no_quota"),
         ("codex", "auth", "login_needed"),
     ] {
+        if task == "auth" {
+            h.forget();
+        }
         let id = b.start_job(agent, &repo, task);
         let r = b.wait(&id, state);
         assert!(state != "done" || r["result"] == "finished", "{r}");
     }
+    h.forget();
     h.set(true, true);
     let id = b.start_job("agy", &repo, "read");
     assert_eq!(b.wait(&id, "done")["result"], "finished");
     h.set(true, false);
+    let id = b.start_job("codex", &repo, "quota");
+    b.wait(&id, "no_quota");
     assert!(b.call("quota", json!({})).to_string().contains("cooldown"));
+    handoff(&h, &mut b, &repo);
+    h.forget();
     #[cfg(debug_assertions)]
     for (mode, state) in [("timeout", "timed_out"), ("stall", "stalled")] {
         let id = h.server(mode).start_job("codex", &repo, "block");
@@ -394,6 +493,8 @@ fn local_stdio() {
         };
         setup(false);
         assert!(fs::read_to_string(&path).unwrap().contains("ai-center"));
+        let skill = h.0.join(".claude/skills/ai-center-delegate/SKILL.md");
+        assert_eq!(skill.exists(), tool == "claude");
         if tool == "claude" {
             let bin = h.0.join(".ai-center/bin/ai-center.exe");
             fs::OpenOptions::new()
@@ -415,6 +516,7 @@ fn local_stdio() {
         }
         setup(true);
         assert_eq!(fs::read_to_string(&path).unwrap(), original);
+        assert!(!skill.exists());
         fs::remove_file(&path).unwrap();
         setup(false);
         setup(true);

@@ -1,6 +1,6 @@
 use crate::{
-    AppPaths, dpapi, fsutil, logs::mask_secrets, providers::ProviderId, remote::runner,
-    sessions::process, settings,
+    AppPaths, dpapi, fsutil, logs::mask_secrets, providers::ProviderId, quota::cache,
+    remote::runner, sessions::process, settings, store::Vault,
 };
 use anyhow::{Context, Result, ensure};
 use chrono::{DateTime, Utc};
@@ -49,6 +49,29 @@ pub struct Request {
     mode: Option<String>,
     timeout_minutes: Option<u64>,
     label: Option<String>,
+    level: Option<Level>,
+    model: Option<String>,
+    effort: Option<String>,
+    fallback: Option<bool>,
+}
+/// How heavy the work is. It picks the model and reasoning effort.
+#[derive(Clone, Copy, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Level {
+    Light,
+    #[default]
+    Standard,
+    Heavy,
+}
+#[derive(Serialize, Deserialize)]
+struct Attempt {
+    agent: ProviderId,
+    state: String,
+    /// The account in use, so a cooldown ends when you switch accounts.
+    profile: Option<Uuid>,
+    until: Option<DateTime<Utc>>,
+    model: Option<String>,
+    effort: Option<String>,
 }
 #[derive(Serialize, Deserialize)]
 struct Identity {
@@ -95,7 +118,35 @@ pub struct Record {
     answer: String,
     files: Vec<String>,
     count: usize,
-    until: Option<DateTime<Utc>>,
+    #[serde(default)]
+    level: Level,
+    /// The caller's own choice, used only with the agent it asked for.
+    #[serde(default)]
+    requested: Option<ProviderId>,
+    #[serde(default)]
+    model: Option<String>,
+    #[serde(default)]
+    effort: Option<String>,
+    #[serde(default)]
+    fallback: bool,
+    #[serde(default)]
+    attempts: Vec<Attempt>,
+}
+fn other(agent: ProviderId) -> ProviderId {
+    if agent == ProviderId::Agy {
+        ProviderId::Codex
+    } else {
+        ProviderId::Agy
+    }
+}
+fn tool(agent: ProviderId) -> &'static str {
+    if agent == ProviderId::Agy { "agy" } else { "codex" }
+}
+/// What the calling AI must do when no agent can take the work.
+fn ask_user(why: &str) -> String {
+    format!(
+        "No AI Center agent can do this ({why}). Tell the user why and ask whether Claude should do it instead. Do not start the work yourself until they agree."
+    )
 }
 fn root(home: &Path) -> PathBuf {
     home.join(".ai-center/jobs")
@@ -140,8 +191,26 @@ impl Record {
         }
         if full && !self.active() {
             v["reason"] = json!(self.reason);
-            if let Some(until) = self.until {
+            if let Some(until) = self.attempts.iter().filter_map(|a| a.until).max() {
                 v["cooldown_until"] = json!(until)
+            }
+            v["attempts"] = json!(
+                self.attempts
+                    .iter()
+                    .map(|a| json!({"agent":a.agent,"state":a.state,"model":a.model,"effort":a.effort}))
+                    .collect::<Vec<_>>()
+            );
+            if !matches!(self.state.as_str(), "done" | "stopped") {
+                let tried: Vec<_> = self
+                    .attempts
+                    .iter()
+                    .map(|a| format!("{}: {}", tool(a.agent), a.state))
+                    .collect();
+                v["next"] = json!(ask_user(&if tried.is_empty() {
+                    self.state.clone()
+                } else {
+                    tried.join("; ")
+                }));
             }
             v["changed_count"] = json!(self.count);
             // The client that asked for the work needs its answer, even in privacy mode.
@@ -200,12 +269,105 @@ pub fn cleanup(home: &Path) {
         }
     }
 }
-pub fn cooldown(list: &[Record], agent: ProviderId) -> Option<DateTime<Utc>> {
+pub fn cooldown(
+    list: &[Record],
+    agent: ProviderId,
+    active: Option<Uuid>,
+) -> Option<DateTime<Utc>> {
     list.iter()
-        .filter(|r| r.agent == agent)
-        .filter_map(|r| r.until)
+        .flat_map(|r| &r.attempts)
+        .filter(|a| a.agent == agent && a.profile == active)
+        .filter_map(|a| a.until)
         .filter(|t| *t > Utc::now())
         .max()
+}
+
+fn active_profile(paths: &AppPaths, agent: ProviderId) -> Option<Uuid> {
+    Vault::metadata(paths.vault_root.clone()).ok()?.active(agent)
+}
+/// Why `agent` cannot take work now, from what is already known. Nothing is probed.
+fn unavailable(paths: &AppPaths, agent: ProviderId, list: &[Record]) -> Option<String> {
+    if runner::resolve_cli(agent).is_none() {
+        return Some("not installed".into());
+    }
+    let active = active_profile(paths, agent);
+    let at = |t: DateTime<Utc>| t.format("%m-%d %H:%M UTC").to_string();
+    if let Some(t) = cooldown(list, agent, active) {
+        return Some(format!("cooling down until {}", at(t)));
+    }
+    let cache = cache::QuotaCache::load(&paths.vault_root).ok()?;
+    let entry = cache.get(agent, active?)?;
+    entry
+        .report
+        .state
+        .counted_windows()
+        .filter(|w| w.remaining_percent <= 0.0)
+        .filter_map(|w| w.reset_at)
+        .filter(|t| *t > Utc::now())
+        .max()
+        .map(|t| format!("quota used up until {}", at(t)))
+}
+
+fn plain(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 64
+        && !value.starts_with('-')
+        && value
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "._-:/".contains(c))
+}
+/// Codex lists the models this account can use in its own cache.
+fn codex_has(paths: &AppPaths, model: &str) -> bool {
+    fs::read(paths.codex_home.join("models_cache.json"))
+        .ok()
+        .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+        .is_some_and(|v| {
+            v["models"]
+                .as_array()
+                .is_some_and(|m| m.iter().any(|m| m["slug"] == model))
+        })
+}
+/// Model and reasoning effort for one attempt. `None` leaves the CLI default.
+fn pick(paths: &AppPaths, r: &Record, agent: ProviderId) -> (Option<String>, Option<String>) {
+    let own = r.requested == Some(agent);
+    let effort = match r.level {
+        Level::Light => "low",
+        Level::Standard => "medium",
+        Level::Heavy => "high",
+    };
+    let model = match (agent, r.level) {
+        (ProviderId::Codex, Level::Light) => Some("gpt-6-luna"),
+        (ProviderId::Codex, Level::Heavy) => Some("gpt-6.2-astra"),
+        _ => None,
+    }
+    .filter(|m| codex_has(paths, m));
+    (
+        r.model
+            .clone()
+            .filter(|_| own)
+            .or(model.map(str::to_owned)),
+        r.effort
+            .clone()
+            .filter(|_| own)
+            .or(Some(effort.to_owned())),
+    )
+}
+
+/// Blocks until the job ends, so a client can wait in a background shell.
+pub fn wait(paths: &AppPaths, id: Uuid) -> i32 {
+    let home = &paths.user_home;
+    loop {
+        let Some(r) = load(home, id) else {
+            println!("Unknown job");
+            return 2;
+        };
+        if !r.active() {
+            let private = settings::read_settings(&paths.vault_root).map_or(true, |s| s.privacy);
+            println!("{}", r.view(private, true));
+            return i32::from(r.state != "done");
+        }
+        thread::sleep(Duration::from_millis(500));
+    }
 }
 
 pub fn query(
@@ -333,18 +495,22 @@ pub fn delegate(
     req: Request,
     s: &Settings,
     cancel: &AtomicBool,
-) -> Result<String, &'static str> {
+) -> Result<String, String> {
     let home = &paths.user_home;
     if !s.enabled || s.folders.is_empty() {
         return Err(
-            "In Settings > MCP turn on Let AI tools hand over work and add an allowed Git folder.",
+            "In Settings > MCP turn on Let AI tools hand over work and add an allowed Git folder."
+                .into(),
         );
     }
     if req.task.trim().is_empty() || req.task.len() > 32768 || req.task.contains('\0') {
-        return Err("Task must be 1-32768 bytes");
+        return Err("Task must be 1-32768 bytes".into());
     }
     if env::var_os("AI_CENTER_SUPERVISED").is_some() {
-        return Err("Recursive delegation denied");
+        return Err("Recursive delegation denied".into());
+    }
+    if req.model.as_deref().is_some_and(|m| !plain(m)) {
+        return Err("Invalid model name".into());
     }
     let (folder, tree) =
         validate(paths, s, &req.folder).map_err(|_| "Choose an allowed local Git folder")?;
@@ -355,21 +521,41 @@ pub fn delegate(
         .iter()
         .any(|r| ancestors.contains(&r.supervisor.pid) && r.supervisor.alive())
     {
-        return Err("Recursive delegation denied");
+        return Err("Recursive delegation denied".into());
     }
     let write = req.mode.as_deref() == Some("write");
     if list.iter().filter(|r| r.active()).count() >= s.limit.clamp(1, 4) {
-        return Err("Concurrent job limit reached");
+        return Err("Concurrent job limit reached".into());
     }
     if write
         && list
             .iter()
             .any(|r| r.active() && r.write && key(&r.tree) == key(&tree))
     {
-        return Err("Worktree already has a writer");
+        return Err("Worktree already has a writer".into());
     }
     if cancel.load(Ordering::Relaxed) {
-        return Err("Cancelled");
+        return Err("Cancelled".into());
+    }
+    let fallback = req.fallback.unwrap_or(true);
+    let mut agent = req.agent;
+    let mut switched = None;
+    if let Some(why) = unavailable(paths, agent, &list) {
+        let next = other(agent);
+        match unavailable(paths, next, &list) {
+            None if fallback => {
+                switched = Some(format!("{} {why}", tool(agent)));
+                agent = next;
+            }
+            second => {
+                return Err(ask_user(&format!(
+                    "{}: {why}; {}: {}",
+                    tool(agent),
+                    tool(next),
+                    second.unwrap_or_else(|| "available, but fallback is off".into())
+                )));
+            }
+        }
     }
     let id = Uuid::new_v4();
     let d = dir(home, id);
@@ -386,7 +572,13 @@ pub fn delegate(
         let now = Utc::now();
         Record {
             id,
-            agent: req.agent,
+            agent,
+            level: req.level.unwrap_or_default(),
+            requested: Some(req.agent),
+            model: req.model,
+            effort: req.effort,
+            fallback,
+            attempts: vec![],
             label: mask_secrets(&req.label.unwrap_or_default())
                 .chars()
                 .take(60)
@@ -404,18 +596,31 @@ pub fn delegate(
             answer: String::new(),
             files: vec![],
             count: 0,
-            until: None,
         }
         .save(home)
     };
     if start().is_err() {
         let _ = fs::remove_dir_all(&d);
-        return Err("Could not start supervisor");
+        return Err("Could not start supervisor".into());
     }
-    Ok(json!({"id":id}).to_string())
+    let mut answer = json!({"id":id,"agent":agent});
+    if let Some(why) = switched {
+        answer["switched_because"] = json!(why);
+    }
+    if let Ok(exe) = env::current_exe() {
+        let exe = exe.to_string_lossy().replace('\\', "/");
+        answer["wait"] = json!(format!("\"{exe}\" mcp-wait {id}"));
+    }
+    Ok(answer.to_string())
 }
 
-fn command(r: &Record, d: &Path, task: String) -> Result<(Command, String)> {
+fn command(
+    r: &Record,
+    d: &Path,
+    task: String,
+    model: Option<&str>,
+    effort: Option<&str>,
+) -> Result<(Command, String)> {
     let exe = runner::resolve_cli(r.agent).context("missing CLI")?;
     let mut cmd = Command::new(&exe);
     let cwd = crate::remote::pty::shell_cwd(&r.folder).map_err(anyhow::Error::msg)?;
@@ -444,9 +649,16 @@ fn command(r: &Record, d: &Path, task: String) -> Result<(Command, String)> {
             ])
             .arg(&cwd)
             .arg("-o")
-            .arg(result)
+            .arg(result);
+            if let Some(model) = model {
+                cmd.args(["-m", model]);
+            }
+            if let Some(effort) = effort {
+                cmd.arg("-c")
+                    .arg(format!("model_reasoning_effort={effort}"));
+            }
             // A complete entry: Codex rejects a bare `enabled` when none is registered.
-            .args([
+            cmd.args([
                 "-c",
                 "mcp_servers.ai-center={command='ai-center',enabled=false}",
                 "-",
@@ -468,6 +680,12 @@ fn command(r: &Record, d: &Path, task: String) -> Result<(Command, String)> {
                 "--output-format",
                 "stream-json",
             ]);
+            if let Some(model) = model {
+                cmd.args(["--model", model]);
+            }
+            if let Some(effort) = effort {
+                cmd.args(["--effort", effort]);
+            }
             Ok((
                 cmd,
                 format!(
@@ -650,6 +868,41 @@ fn agy_text(out: &str) -> String {
         .unwrap_or_default()
 }
 
+struct Outcome {
+    state: &'static str,
+    reason: String,
+    answer: String,
+    until: Option<DateTime<Utc>>,
+    /// The CLI refused the model or effort we chose.
+    bad_flags: bool,
+}
+impl Outcome {
+    fn new(state: &'static str, reason: &str) -> Self {
+        Self {
+            state,
+            reason: reason.into(),
+            answer: String::new(),
+            until: None,
+            bad_flags: false,
+        }
+    }
+}
+fn refused_flags(text: &str) -> bool {
+    let s = text.to_ascii_lowercase();
+    let has = |patterns: &[&str]| patterns.iter().any(|p| s.contains(p));
+    has(&["model", "effort", "flag"])
+        && has(&[
+            "unknown",
+            "unsupported",
+            "not supported",
+            "invalid",
+            "not found",
+            "not defined",
+            "does not exist",
+            "unexpected argument",
+        ])
+}
+
 fn run(paths: &AppPaths, r: &mut Record) -> Result<()> {
     let home = &paths.user_home;
     let d = dir(home, r.id);
@@ -658,14 +911,99 @@ fn run(paths: &AppPaths, r: &mut Record) -> Result<()> {
         task.len() <= 32768 && (1..=240).contains(&r.timeout),
         "invalid job"
     );
-    let (mut cmd, input) = command(r, &d, task)?;
     let s = settings::read_settings(&paths.vault_root)?.handoff;
     let (folder, tree) = validate(paths, &s, &r.folder)?;
     ensure!(folder == r.folder && tree == r.tree, "directory changed");
+    let mut plain_retry = false;
+    let mut left_off = false;
+    loop {
+        let agent = r.agent;
+        let (model, effort) = if plain_retry {
+            (None, None)
+        } else {
+            pick(paths, r, agent)
+        };
+        let input = if left_off && r.write {
+            format!(
+                "A previous agent stopped partway and may have left changes. Check git status and git diff before continuing.\n\n{task}"
+            )
+        } else {
+            task.clone()
+        };
+        let profile = active_profile(paths, agent);
+        let out = attempt(paths, r, input, model.as_deref(), effort.as_deref())
+            .unwrap_or_else(|_| {
+                Outcome::new("failed", "Check CLI installation and sandbox")
+            });
+        r.attempts.push(Attempt {
+            agent,
+            state: out.state.into(),
+            profile,
+            until: out.until,
+            model: model.clone(),
+            effort: effort.clone(),
+        });
+        r.answer = out.answer;
+        if out.bad_flags && !plain_retry && (model.is_some() || effort.is_some()) {
+            plain_retry = true;
+            continue;
+        }
+        let next = other(agent);
+        if matches!(out.state, "no_quota" | "login_needed" | "failed" | "stalled")
+            && r.fallback
+            && !r.attempts.iter().any(|a| a.agent == next)
+            && unavailable(paths, next, &recent(home)).is_none()
+        {
+            r.agent = next;
+            r.state = "running".into();
+            r.save(home)?;
+            plain_retry = false;
+            left_off = true;
+            continue;
+        }
+        r.finish(out.state, &out.reason);
+        break;
+    }
+    // Never persist raw CLI streams: even JSON events can contain commands and environment values.
+    let summary = format!(
+        "{} started\n{} {}: {}\n{}",
+        r.started,
+        r.ended.unwrap_or_else(Utc::now),
+        r.state,
+        r.reason,
+        r.answer
+    );
+    fsutil::atomic_write(&d.join("log.txt"), mask_secrets(&summary).as_bytes())?;
+    if r.state == "stopped" {
+        r.save(home)?;
+    }
+    if let Ok(files) = git(&tree, &["status", "--porcelain=v1", "-z", "--no-renames"]) {
+        for f in files.split(|b| *b == 0).filter(|f| f.len() > 3) {
+            r.count += 1;
+            if r.count <= 20 {
+                r.files
+                    .push(mask_secrets(&String::from_utf8_lossy(&f[3..])))
+            }
+        }
+    }
+    Ok(())
+}
+
+/// One run of one agent. It reports how it ended and leaves the job open.
+fn attempt(
+    paths: &AppPaths,
+    r: &mut Record,
+    task: String,
+    model: Option<&str>,
+    effort: Option<&str>,
+) -> Result<Outcome> {
+    let home = &paths.user_home;
+    let d = dir(home, r.id);
+    let (mut cmd, input) = command(r, &d, task, model, effort)?;
+    let folder = r.folder.clone();
     let stop = d.join("stop");
     if stop.exists() {
-        r.finish("stopped", "Stopped before launch");
-        return Ok(());
+        return Ok(Outcome::new("stopped", "Stopped before launch"));
     }
     // No PID-based fallback: closing the last, non-inheritable handle kills the entire tree,
     // including when the supervisor crashes.
@@ -703,15 +1041,16 @@ fn run(paths: &AppPaths, r: &mut Record) -> Result<()> {
     let mut out = vec![];
     let mut log = vec![];
     let mut ended = None;
+    let mut ending = None;
     let mut status = None;
     let (timeout, stall) = durations(r.timeout);
     loop {
         if stop.exists() {
-            r.finish("stopped", "Stopped by user");
+            ending = Some(Outcome::new("stopped", "Stopped by user"));
             break;
         }
         if start.elapsed() >= timeout {
-            r.finish("timed_out", "Time limit");
+            ending = Some(Outcome::new("timed_out", "Time limit"));
             break;
         }
         let data = rx.recv_timeout(Duration::from_millis(150));
@@ -728,7 +1067,7 @@ fn run(paths: &AppPaths, r: &mut Record) -> Result<()> {
             }
         }
         if last.elapsed() >= stall {
-            r.finish("stalled", "No output or file changes");
+            ending = Some(Outcome::new("stalled", "No output or file changes"));
             break;
         }
         let closed = matches!(data, Err(std::sync::mpsc::RecvTimeoutError::Disconnected));
@@ -780,64 +1119,25 @@ fn run(paths: &AppPaths, r: &mut Record) -> Result<()> {
         let _ = f.take(MAX_LOG as u64).read_to_string(&mut answer);
         let _ = fs::remove_file(result_file);
     }
-    if r.active() {
-        let reason = classify(&diagnostic);
-        if !cli_error
-            && status.is_some_and(|s| s.success())
-            && !answer.trim().is_empty()
-        {
-            r.finish("done", "Completed");
-            r.answer = final_text(&answer);
-        } else {
-            if reason == "CLI failed" {
-                r.answer = final_text(&answer)
-            }
-            if matches!(reason, "no_quota" | "login_needed") {
-                r.until = Some(reset(&diagnostic));
-                let other = if r.agent == ProviderId::Agy {
-                    ProviderId::Codex
-                } else {
-                    ProviderId::Agy
-                };
-                let availability = if runner::resolve_cli(other).is_none() {
-                    "not installed"
-                } else if cooldown(&recent(home), other).is_some() {
-                    "cooldown"
-                } else {
-                    "available (not probed)"
-                };
-                r.finish(
-                    reason,
-                    &format!("{reason}; {} {availability}", other.display_name()),
-                );
-            } else {
-                r.finish("failed", reason)
-            }
+    if let Some(ending) = ending {
+        return Ok(ending);
+    }
+    let reason = classify(&diagnostic);
+    let mut end;
+    if !cli_error && status.is_some_and(|s| s.success()) && !answer.trim().is_empty() {
+        end = Outcome::new("done", "Completed");
+        end.answer = final_text(&answer);
+    } else if matches!(reason, "no_quota" | "login_needed") {
+        end = Outcome::new(reason, reason);
+        end.until = Some(reset(&diagnostic));
+    } else {
+        end = Outcome::new("failed", reason);
+        end.bad_flags = refused_flags(&diagnostic);
+        if reason == "CLI failed" {
+            end.answer = final_text(&answer)
         }
     }
-    // Never persist raw CLI streams: even JSON events can contain commands and environment values.
-    let summary = format!(
-        "{} started\n{} {}: {}\n{}",
-        r.started,
-        r.ended.unwrap_or_else(Utc::now),
-        r.state,
-        r.reason,
-        r.answer
-    );
-    fsutil::atomic_write(&d.join("log.txt"), mask_secrets(&summary).as_bytes())?;
-    if r.state == "stopped" {
-        r.save(home)?;
-    }
-    if let Ok(files) = git(&tree, &["status", "--porcelain=v1", "-z", "--no-renames"]) {
-        for f in files.split(|b| *b == 0).filter(|f| f.len() > 3) {
-            r.count += 1;
-            if r.count <= 20 {
-                r.files
-                    .push(mask_secrets(&String::from_utf8_lossy(&f[3..])))
-            }
-        }
-    }
-    Ok(())
+    Ok(end)
 }
 fn durations(minutes: u64) -> (Duration, Duration) {
     #[cfg(debug_assertions)]
@@ -895,7 +1195,12 @@ pub fn samples() -> Vec<Record> {
             answer: String::new(),
             files: vec![],
             count: 0,
-            until: None,
+            level: Level::Standard,
+            requested: None,
+            model: None,
+            effort: None,
+            fallback: true,
+            attempts: vec![],
         }
     })
     .collect()
