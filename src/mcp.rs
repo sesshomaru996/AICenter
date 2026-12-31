@@ -2057,12 +2057,43 @@ fn from_paths(id: ProviderId, p: &AppPaths) -> Config {
         &p.gemini_dir,
     )
 }
+/// The playbook that tells Claude Code how to hand work over.
+const SKILL: &str = include_str!("../skills/ai-center-delegate/SKILL.md");
+/// While this line is in the installed file, AI Center keeps it up to date.
+const MANAGED: &str = "<!-- managed by AI Center";
+fn sync_skill(claude: &Path, add: bool) -> std::io::Result<()> {
+    use std::fs;
+    let dir = claude.join("skills/ai-center-delegate");
+    let file = dir.join("SKILL.md");
+    let found = match fs::read_to_string(&file) {
+        Ok(text) => Some(text),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e),
+    };
+    // A file without the marker belongs to the user now.
+    if found.as_ref().is_some_and(|t| !t.contains(MANAGED)) {
+        return Ok(());
+    }
+    if add {
+        if found.as_deref() != Some(SKILL) {
+            fs::create_dir_all(&dir)?;
+            fsutil::atomic_write(&file, SKILL.as_bytes()).map_err(std::io::Error::other)?;
+        }
+    } else if found.is_some() {
+        fs::remove_file(&file)?;
+        let _ = fs::remove_dir(&dir);
+    }
+    Ok(())
+}
 pub fn refresh_bin(p: &AppPaths) {
     if ALL_PROVIDERS
         .iter()
         .any(|id| from_paths(*id, p).added(&p.user_home))
     {
         let _ = install(&p.user_home);
+    }
+    if from_paths(Cc, p).added(&p.user_home) {
+        let _ = sync_skill(&p.claude_config, true);
     }
 }
 impl Config {
@@ -2128,6 +2159,9 @@ pub fn setup() {
         let file = from_paths(id, &p);
         let vault = Vault::metadata(p.vault_root).map_err(|_| BAD)?;
         file.register(&vault, &p.user_home, args.len() == 1, false)?;
+        if id == Cc {
+            sync_skill(&p.claude_config, args.len() == 1).map_err(|_| WRITE)?;
+        }
         Ok(())
     })();
     println!("{}", t(result.err().unwrap_or("mcp.saved")));
@@ -2142,6 +2176,10 @@ impl State {
         }
         let vault = Vault::load(p.vault_root.clone()).map_err(|_| BAD)?;
         let undo = self.files[&id].register(&vault, &p.user_home, add, confirmed)?;
+        if id == Cc {
+            // The server works without it; the next start tries again.
+            let _ = sync_skill(&p.claude_config, add);
+        }
         self.undo = undo.into_iter().collect();
         self.refresh(p);
         Ok(())

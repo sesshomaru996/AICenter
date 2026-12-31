@@ -27,12 +27,12 @@ fn main() {
         assert_eq!(args[4], "-C");
         assert_eq!(args[6], "-o");
         assert_eq!(
-            &args[8..],
+            &args[args.len() - 3..],
             ["-c", "mcp_servers.ai-center={command='ai-center',enabled=false}", "-"]
         );
     } else {
         assert_eq!(
-            args,
+            args[..10],
             [
                 "--print=",
                 "--no-server",
@@ -55,6 +55,18 @@ fn main() {
             );
             return;
         }
+    }
+    if task.contains("badflag")
+        && args
+            .iter()
+            .any(|a| a == "--effort" || a.starts_with("model_reasoning_effort"))
+    {
+        eprintln!("error: unsupported value for reasoning effort");
+        std::process::exit(2)
+    }
+    if task.contains("limitboth") || (codex && task.contains("limitcodex")) {
+        eprintln!("rate limit 429 retry in 2h");
+        std::process::exit(1)
     }
     if task.contains("block") {
         std::thread::sleep(Duration::from_secs(60));
@@ -93,6 +105,21 @@ fn main() {
         for n in 0..24 {
             std::fs::write(format!("edit-{n}"), "ok").unwrap()
         }
+    }
+    if task.contains("echo") {
+        let flags = if codex {
+            args[8..args.len() - 3].join(" ")
+        } else {
+            args[10..].join(" ")
+        };
+        if codex {
+            std::fs::write(&args[7], format!("flags {flags}").trim()).unwrap();
+        } else {
+            println!(
+                r#"{{"event":"result","result":{{"status":"SUCCESS","response":"flags {flags}","error":""}}}}"#
+            );
+        }
+        return;
     }
     if codex {
         std::fs::write(
